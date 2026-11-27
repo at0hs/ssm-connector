@@ -23,12 +23,14 @@ function Update-SsmcMenuState {
         [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
         [Parameter(Mandatory)][string]$KeyName,
         [char]$KeyChar = [char]0,
-        [Parameter(Mandatory)][int]$PageSize
+        [Parameter(Mandatory)][int]$PageSize,
+        [string]$ToggleKey = ''
     )
     $filter = $State.Filter
     $cursor = $State.Cursor
     $action = 'None'
     switch ($KeyName) {
+        { $ToggleKey -ne '' -and $_ -eq $ToggleKey } { $action = 'Toggle' }
         'UpArrow' { $cursor-- }
         'DownArrow' { $cursor++ }
         'PageUp' { $cursor -= $PageSize }
@@ -116,16 +118,48 @@ function Write-SsmcMenuLine {
     }
 }
 
+function Get-SsmcMenuToggleText {
+    param($Toggle, $Value)
+    if (-not [string]::IsNullOrEmpty($Toggle.Message)) { return "ログ: OFF（$($Toggle.Message)）" }
+    return [string](& $Toggle.Describe $Value $Toggle.Enabled)
+}
+
+function Switch-SsmcMenuToggle {
+    param([Parameter(Mandatory)]$Toggle)
+    # ON から OFF へは常に切り替えられる。OFF から ON へは Validate が通ったときだけ
+    if ($Toggle.Enabled) {
+        $Toggle.Enabled = $false
+        $Toggle.Message = ''
+        return
+    }
+    $reason = & $Toggle.Validate
+    if ([string]::IsNullOrEmpty($reason)) {
+        $Toggle.Enabled = $true
+        $Toggle.Message = ''
+    } else {
+        $Toggle.Message = [string]$reason
+    }
+}
+
 function Write-SsmcMenuFrame {
-    param([int]$Origin, [string]$Title, [object[]]$Items, $State, [int]$PageSize)
+    param([int]$Origin, [string]$Title, [object[]]$Items, $State, [int]$PageSize, $Toggle = $null)
     # 最終桁まで書くと折り返して表示が崩れるため 1 桁残す
     $width = [Math]::Max(20, [Console]::WindowWidth - 1)
     $indexes = @(Get-SsmcMenuFilteredIndex -Items $Items -Filter $State.Filter)
-    Write-SsmcMenuLine -Row $Origin -Width $width -Text "$Title  [↑↓:移動 Enter:決定 文字:絞り込み Esc:終了]" -Color Cyan
-    Write-SsmcMenuLine -Row ($Origin + 1) -Width $width -Text " 絞り込み: $($State.Filter)_  ($($indexes.Count)/$($Items.Count) 件)"
+    $help = if ($null -ne $Toggle) { '↑↓:移動 Enter:決定 F2:ログ切替 文字:絞り込み Esc:終了' } else { '↑↓:移動 Enter:決定 文字:絞り込み Esc:終了' }
+    Write-SsmcMenuLine -Row $Origin -Width $width -Text "$Title  [$help]" -Color Cyan
+    # 切り替え行があるときは、絞り込み行と一覧を 1 行ずつ下げる
+    $offset = 0
+    if ($null -ne $Toggle) {
+        $offset = 1
+        $highlighted = $null
+        if ($indexes.Count -gt 0) { $highlighted = $Items[$indexes[$State.Cursor]].Value }
+        Write-SsmcMenuLine -Row ($Origin + 1) -Width $width -Text (' ' + (Get-SsmcMenuToggleText -Toggle $Toggle -Value $highlighted))
+    }
+    Write-SsmcMenuLine -Row ($Origin + 1 + $offset) -Width $width -Text " 絞り込み: $($State.Filter)_  ($($indexes.Count)/$($Items.Count) 件)"
     for ($row = 0; $row -lt $PageSize; $row++) {
         $position = $State.Top + $row
-        $lineRow = $Origin + 2 + $row
+        $lineRow = $Origin + 2 + $offset + $row
         if ($position -ge $indexes.Count) {
             Write-SsmcMenuLine -Row $lineRow -Width $width -Text ''
             continue
@@ -144,11 +178,35 @@ function Write-SsmcMenuFrame {
 function Show-SsmcMenu {
     param(
         [Parameter(Mandatory)][string]$Title,
-        [Parameter(Mandatory)][object[]]$Items
+        [Parameter(Mandatory)][object[]]$Items,
+        [AllowNull()]$Toggle = $null
     )
-    if (-not (Test-SsmcInteractiveConsole)) { return (Show-SsmcNumberMenu -Title $Title -Items $Items) }
-    $pageSize = [Math]::Max(1, [Math]::Min($Items.Count, [Console]::WindowHeight - 4))
-    $lineCount = $pageSize + 2
+    if (-not (Test-SsmcInteractiveConsole)) {
+        $picked = Show-SsmcNumberMenu -Title $Title -Items $Items
+        if ($null -ne $Toggle -and $null -ne $picked) {
+            if (Read-SsmcConfirmation -Message 'ログを記録しますか？' -DefaultYes:$Toggle.Enabled) {
+                $reason = & $Toggle.Validate
+                if ([string]::IsNullOrEmpty($reason)) {
+                    $Toggle.Enabled = $true
+                } else {
+                    Write-Host "ログを記録できません: $reason。ログを記録せずに接続します。" -ForegroundColor Yellow
+                    $Toggle.Enabled = $false
+                }
+            } else {
+                $Toggle.Enabled = $false
+            }
+        }
+        return $picked
+    }
+    # 切り替え行を出すときは、その分だけ 1 行多く確保する
+    $extraLines = 0
+    $toggleKey = ''
+    if ($null -ne $Toggle) {
+        $extraLines = 1
+        $toggleKey = 'F2'
+    }
+    $pageSize = [Math]::Max(1, [Math]::Min($Items.Count, [Console]::WindowHeight - 4 - $extraLines))
+    $lineCount = $pageSize + 2 + $extraLines
     # 先に描画領域を確保してから、その先頭行を基準に描き直す
     for ($i = 0; $i -lt $lineCount; $i++) { [Console]::WriteLine() }
     $origin = [Console]::CursorTop - $lineCount
@@ -157,9 +215,10 @@ function Show-SsmcMenu {
     try {
         [Console]::CursorVisible = $false
         while ($true) {
-            Write-SsmcMenuFrame -Origin $origin -Title $Title -Items $Items -State $state -PageSize $pageSize
+            Write-SsmcMenuFrame -Origin $origin -Title $Title -Items $Items -State $state -PageSize $pageSize -Toggle $Toggle
             $key = [Console]::ReadKey($true)
-            $state = Update-SsmcMenuState -State $state -Items $Items -KeyName $key.Key.ToString() -KeyChar $key.KeyChar -PageSize $pageSize
+            $state = Update-SsmcMenuState -State $state -Items $Items -KeyName $key.Key.ToString() -KeyChar $key.KeyChar -PageSize $pageSize -ToggleKey $toggleKey
+            if ($state.Action -eq 'Toggle') { Switch-SsmcMenuToggle -Toggle $Toggle }
             if ($state.Action -eq 'Cancel') { return $null }
             if ($state.Action -eq 'Select') {
                 $indexes = @(Get-SsmcMenuFilteredIndex -Items $Items -Filter $state.Filter)
@@ -193,7 +252,15 @@ function Show-SsmcNumberMenu {
 }
 
 function Read-SsmcConfirmation {
-    param([Parameter(Mandatory)][string]$Message)
+    param(
+        [Parameter(Mandatory)][string]$Message,
+        [switch]$DefaultYes
+    )
+    if ($DefaultYes) {
+        $answer = Read-Host "$Message [Y/n]"
+        if ([string]::IsNullOrWhiteSpace($answer)) { return $true }
+        return ($answer.Trim() -match '^(y|yes)$')
+    }
     $answer = Read-Host "$Message [y/N]"
     return ($answer -match '^(y|yes)$')
 }
