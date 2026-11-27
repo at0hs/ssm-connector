@@ -319,6 +319,12 @@ Describe 'SessionRecorder.Run (ConPTY 実機)' -Skip:(-not $script:conPtySmoke) 
         $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c exit 7' -Log $script:log -Screen $script:screen
         $result.ExitCode | Should -Be 7
     }
+    It '最後の出力に改行がなくても、書きかけの行は CRLF で終わる（続けて書く行が同じ行に載らない）' {
+        $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c "<nul set /p=abc & exit /b 0"' -Log $script:log -Screen $script:screen
+        $result.ExitCode | Should -Be 0
+        $text = [System.Text.Encoding]::UTF8.GetString($script:log.ToArray())
+        $text.EndsWith("abc`r`n") | Should -BeTrue
+    }
     It 'ログへの書き込みが失敗しても、セッションは続いて LogWriteFailed になる' {
         $failing = [SsmcTestSupport.ThrowingStream]::new()
         $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c echo hello-conpty' -Log $failing -Screen $script:screen

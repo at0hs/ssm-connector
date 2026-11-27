@@ -654,7 +654,12 @@ namespace Ssmc
                 }
                 try
                 {
-                    Append(sanitizer.Flush());
+                    // 書きかけの行は改行なしで返る。あとに続く行（終了時刻など）が同じ行に載らないよう、CRLF で閉じる。
+                    string rest = sanitizer.Flush();
+                    if (rest.Length > 0)
+                    {
+                        Append(rest + "\r\n");
+                    }
                 }
                 catch (Exception)
                 {

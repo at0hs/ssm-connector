@@ -301,8 +301,23 @@ Describe 'Log: Assert-SsmcLogPattern' {
         @{ pattern = 'a\b.log' }
         @{ pattern = 'a/b.log' }
         @{ pattern = '' }
+        @{ pattern = '{env}:x.log' }
+        @{ pattern = 'a*b.log' }
+        @{ pattern = 'a?b.log' }
+        @{ pattern = 'a|b.log' }
+        @{ pattern = 'a<b>.log' }
+        @{ pattern = 'a"b.log' }
     ) {
         Get-ExitCodeOf { Assert-SsmcLogPattern -Pattern $pattern } | Should -Be 1
+    }
+    It 'ファイル名に使えない文字を含むパターンは、その文字を示して失敗する' {
+        $err = { Assert-SsmcLogPattern -Pattern '{env}:a*b.log' } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err.Exception.Message.Contains(':') | Should -BeTrue
+        $err.Exception.Message.Contains('*') | Should -BeTrue
+    }
+    It '日本語や空白を含むパターンは通る' {
+        { Assert-SsmcLogPattern -Pattern '日本語 {name}.log' } | Should -Not -Throw
     }
 }
 
@@ -381,7 +396,7 @@ Describe 'Log: Get-SsmcLogFileName' {
         Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name ("a`tb`r`nc" + [char]0 + 'd') | Should -Be 'a_b__c_d.log'
     }
     It 'パターン自体の文字は置き換えない' {
-        Get-SsmcLogFileName -Pattern '{env}:x.log' -Time $script:Time -EnvKey 'p' | Should -Be 'p:x.log'
+        Get-SsmcLogFileName -Pattern '{env}-x y.log' -Time $script:Time -EnvKey 'p' | Should -Be 'p-x y.log'
     }
     It '日本語と空白はそのまま残す' {
         Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name '本番 web01' | Should -Be '本番 web01.log'
@@ -1213,6 +1228,15 @@ Describe 'Session: Start-SsmcSession（ログ記録）' {
         $err.Exception.Message | Should -BeLike '*CreateProcess に失敗しました*'
         $file = @(Get-ChildItem -LiteralPath $script:logDir)[0]
         $script:utf8.GetString([System.IO.File]::ReadAllBytes($file.FullName)) | Should -Match "# 終了: "
+        $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $stream.Dispose()
+    }
+    It '記録用の処理が終了コードつきの例外を投げたら、その終了コードのまま失敗し、ストリームを閉じる' {
+        Mock -ModuleName SsmcCore Invoke-SsmcRecordedSession { throw (New-SsmcException -Message 'x' -ExitCode 1) }
+        $err = { Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err.Exception.Message | Should -BeExactly 'x'
+        $file = @(Get-ChildItem -LiteralPath $script:logDir)[0]
         $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
         $stream.Dispose()
     }

@@ -446,6 +446,14 @@ function Assert-SsmcLogPattern {
             throw (New-SsmcException -Message "fileNamePattern に使えない変数があります: $($match.Value) (使えるのは $($script:LogPatternVariables -join ' ') です)" -ExitCode 1)
         }
     }
+    # 変数を除いた固定の部分に、ファイル名に使えない文字 (: * ? " < > | など) がないか確認する
+    $literal = $Pattern
+    foreach ($variable in $script:LogPatternVariables) { $literal = $literal.Replace($variable, '') }
+    $invalid = @($literal.ToCharArray() | Where-Object { [System.IO.Path]::GetInvalidFileNameChars() -contains $_ } | Select-Object -Unique)
+    if ($invalid.Count -gt 0) {
+        $shown = ($invalid | ForEach-Object { if ([int]$_ -lt 32) { '(制御文字)' } else { [string]$_ } }) -join ' '
+        throw (New-SsmcException -Message "fileNamePattern にファイル名に使えない文字があります: $shown ($Pattern)" -ExitCode 1)
+    }
 }
 
 function ConvertTo-SsmcLogSetting {
@@ -1068,6 +1076,8 @@ function Start-SsmcSession {
         try {
             $result = Invoke-SsmcRecordedSession -Arguments $sessionArguments -LogStream $logFile.Stream
         } catch {
+            # 終了コードを持つ例外（aws が見つからないなど）は、そのまま投げ直す
+            if ($null -ne $_.Exception.Data['SsmcExitCode']) { throw }
             throw (New-SsmcException -Message "セッションの記録に失敗しました: $($_.Exception.Message)" -ExitCode 3)
         } finally {
             # 終了時刻の行は、書き込める状態のときだけ書く（書けなくても本来のエラーを隠さない）
