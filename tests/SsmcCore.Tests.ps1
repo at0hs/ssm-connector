@@ -1091,6 +1091,90 @@ Describe 'Session: Start-SsmcSession' {
     }
 }
 
+Describe 'Session: Initialize-SsmcRecorder' {
+    BeforeEach {
+        Mock -ModuleName SsmcCore Import-SsmcRecorderType { }
+        Mock -ModuleName SsmcCore Test-SsmcConPtySupported { $true }
+        Mock -ModuleName SsmcCore Test-SsmcConsoleRedirected { $false }
+    }
+    It '条件が揃っていれば何も返さず、例外も出さない' {
+        $result = Initialize-SsmcRecorder
+        $result | Should -BeNullOrEmpty
+        Should -Invoke -ModuleName SsmcCore Import-SsmcRecorderType -Times 1 -Exactly
+    }
+    It '続けて 2 回呼んでもエラーにならない' {
+        { Initialize-SsmcRecorder; Initialize-SsmcRecorder } | Should -Not -Throw
+    }
+    It 'C# の読み込みに失敗したら、理由と -NoLog の案内つきで終了コード 1 で失敗する' {
+        Mock -ModuleName SsmcCore Import-SsmcRecorderType { throw 'コンパイルエラーです' }
+        $err = { Initialize-SsmcRecorder } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err.Exception.Message | Should -BeLike '*コンパイルエラーです*'
+        $err.Exception.Message | Should -BeLike '*-NoLog*'
+    }
+    It 'ConPTY が使えない Windows では、1809 以降が必要な旨と -NoLog の案内つきで終了コード 1 で失敗する' {
+        Mock -ModuleName SsmcCore Test-SsmcConPtySupported { $false }
+        $err = { Initialize-SsmcRecorder } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err.Exception.Message | Should -BeLike '*1809*'
+        $err.Exception.Message | Should -BeLike '*-NoLog*'
+    }
+    It '標準入出力がリダイレクトされていたら、対話的なコンソールが必要な旨と -NoLog の案内つきで終了コード 1 で失敗する' {
+        Mock -ModuleName SsmcCore Test-SsmcConsoleRedirected { $true }
+        $err = { Initialize-SsmcRecorder } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err.Exception.Message | Should -BeLike '*対話的なコンソール*'
+        $err.Exception.Message | Should -BeLike '*-NoLog*'
+    }
+}
+
+Describe 'Session: Import-SsmcRecorderType' {
+    It 'SsmcRecorder.cs を読み込み、2 回呼んでもエラーにならない' {
+        InModuleScope SsmcCore {
+            { Import-SsmcRecorderType; Import-SsmcRecorderType } | Should -Not -Throw
+            'Ssmc.SessionRecorder' -as [type] | Should -Not -BeNullOrEmpty
+        }
+    }
+}
+
+Describe 'Session: Invoke-SsmcRecordedSession' {
+    BeforeEach {
+        Mock -ModuleName SsmcCore Invoke-SsmcRecorderRun { [pscustomobject]@{ ExitCode = 0; LogWriteFailed = $false } }
+        $script:stream = [System.IO.MemoryStream]::new()
+    }
+    AfterEach { $script:stream.Dispose() }
+    It 'aws のパスを引用符で囲んだコマンドラインを Run へ渡す' {
+        Mock -ModuleName SsmcCore Get-SsmcAwsPath { 'C:\path with space\aws.exe' }
+        $arguments = @('ssm', 'start-session', '--target', 'i-0abc', '--region', 'ap-northeast-1')
+        Invoke-SsmcRecordedSession -Arguments $arguments -LogStream $script:stream | Out-Null
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecorderRun -Times 1 -Exactly -ParameterFilter {
+            $CommandLine -ceq '"C:\path with space\aws.exe" ssm start-session --target i-0abc --region ap-northeast-1' -and
+            [object]::ReferenceEquals($LogStream, $script:stream)
+        }
+    }
+    It '引数に空白があれば引用符で囲む' {
+        Mock -ModuleName SsmcCore Get-SsmcAwsPath { 'C:\aws\aws.exe' }
+        Invoke-SsmcRecordedSession -Arguments @('ssm', '--parameters', 'a b') -LogStream $script:stream | Out-Null
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecorderRun -Times 1 -Exactly -ParameterFilter {
+            $CommandLine -ceq '"C:\aws\aws.exe" ssm --parameters "a b"'
+        }
+    }
+    It '終了コードとログ書き込み失敗の有無を返す' {
+        Mock -ModuleName SsmcCore Get-SsmcAwsPath { 'C:\aws\aws.exe' }
+        Mock -ModuleName SsmcCore Invoke-SsmcRecorderRun { [pscustomobject]@{ ExitCode = 7; LogWriteFailed = $true } }
+        $result = Invoke-SsmcRecordedSession -Arguments @('ssm', 'start-session') -LogStream $script:stream
+        $result.ExitCode | Should -Be 7
+        $result.ExitCode | Should -BeOfType [int]
+        $result.LogWriteFailed | Should -BeTrue
+    }
+    It 'aws が見つからなければ終了コード 1 で失敗し、Run は呼ばない' {
+        Mock -ModuleName SsmcCore Get-SsmcAwsPath { $null }
+        $err = { Invoke-SsmcRecordedSession -Arguments @('ssm') -LogStream $script:stream } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecorderRun -Times 0 -Exactly
+    }
+}
+
 Describe 'Help: Get-SsmcHelpText' {
     It '設定がなければ使い方だけを返す' {
         $text = Get-SsmcHelpText -Config $null

@@ -981,6 +981,70 @@ function Start-SsmcSession {
         throw (New-SsmcException -Message "セッションの開始に失敗しました（終了コード: $exitCode）。" -ExitCode 3)
     }
 }
+
+# 以下 3 つは、.NET や環境の状態を読むだけの薄い関数（テストで Mock して差し替える）
+function Test-SsmcConPtySupported {
+    return [Ssmc.SessionRecorder]::IsSupported()
+}
+
+function Test-SsmcConsoleRedirected {
+    return ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected)
+}
+
+function Import-SsmcRecorderType {
+    if ('Ssmc.SessionRecorder' -as [type]) { return }
+    if ('Ssmc.LogSanitizer' -as [type]) {
+        # 同じプロセスで古い SsmcRecorder.cs だけがコンパイルされている（型は 1 度読み込むと入れ替えられない）
+        throw '古い版の SsmcRecorder.cs がすでに読み込まれています。PowerShell を開き直してください。'
+    }
+    Add-Type -Path (Join-Path $PSScriptRoot 'SsmcRecorder.cs') -ErrorAction Stop
+}
+
+# 記録に必要なもの（C# のコンパイル、ConPTY、対話的なコンソール）が揃っているか確認し、揃っていなければ終了コード 1 で失敗する。
+# 黙って記録なしにはしない。MFA の入力より前に呼ぶ。何度呼んでもよい。
+function Initialize-SsmcRecorder {
+    $hint = '記録なしで接続するには -NoLog を指定してください。'
+    try {
+        Import-SsmcRecorderType
+    } catch {
+        throw (New-SsmcException -Message "ログの記録を準備できませんでした: $($_.Exception.Message) $hint" -ExitCode 1)
+    }
+    if (-not (Test-SsmcConPtySupported)) {
+        throw (New-SsmcException -Message "ログの記録には ConPTY が必要です（Windows 10 1809 以降）。この Windows では使えません。$hint" -ExitCode 1)
+    }
+    if (Test-SsmcConsoleRedirected) {
+        throw (New-SsmcException -Message "ログの記録には対話的なコンソールが必要です（標準入力または標準出力がリダイレクトされています）。$hint" -ExitCode 1)
+    }
+}
+
+# Ssmc.SessionRecorder.Run を呼ぶだけの薄い関数（テストで Mock して差し替える）
+function Invoke-SsmcRecorderRun {
+    param(
+        [Parameter(Mandatory)][string]$CommandLine,
+        [Parameter(Mandatory)][System.IO.Stream]$LogStream
+    )
+    return [Ssmc.SessionRecorder]::Run($CommandLine, $LogStream)
+}
+
+# aws を ConPTY の中で対話的に実行し、出力を LogStream へ記録する。Invoke-AwsInteractive の記録版。
+function Invoke-SsmcRecordedSession {
+    param(
+        [Parameter(Mandatory)][string[]]$Arguments,
+        [Parameter(Mandatory)][System.IO.Stream]$LogStream
+    )
+    $awsPath = Get-SsmcAwsPath
+    if ([string]::IsNullOrEmpty($awsPath)) {
+        throw (New-SsmcException -Message 'aws コマンドが見つかりません。' -ExitCode 1)
+    }
+    Write-SsmcVerbose (Format-SsmcAwsCommandLine $Arguments)
+    # 認証情報は環境変数で渡されており、ConPTY の中のプロセスへそのまま引き継がれる
+    $commandLine = '"' + $awsPath + '" ' + (ConvertTo-SsmcArgumentString $Arguments)
+    $result = Invoke-SsmcRecorderRun -CommandLine $commandLine -LogStream $LogStream
+    return [pscustomobject]@{
+        ExitCode       = [int]$result.ExitCode
+        LogWriteFailed = [bool]$result.LogWriteFailed
+    }
+}
 #endregion
 
 #region Help
