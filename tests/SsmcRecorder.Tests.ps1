@@ -192,4 +192,31 @@ Describe 'LogSanitizer の不正な入力' {
     It '文字の途中の ESC は新しいシーケンスとして扱う' {
         Invoke-Sanitize "a$E[3$($E)[1mb`r`n" | Should -Be "ab`r`n"
     }
+    It '挿入（CSI @）を繰り返しても 1 行の上限を超えない' {
+        $s = New-Object Ssmc.LogSanitizer
+        [void]$s.Feed("abc`r")
+        $insert = "$E[9999@"
+        $s.Feed($insert * 3000) | Should -Be ''
+        $text = $s.Flush()
+        $text.Length | Should -BeLessOrEqual 20000
+        $text | Should -Match 'abc$'
+    }
+    It '改行のない 1 MB の行は 20000 文字で切り詰める' {
+        $s = New-Object Ssmc.LogSanitizer
+        $chunk = 'x' * 65536
+        1..16 | ForEach-Object { [void]$s.Feed($chunk) }
+        $s.Flush().Length | Should -Be 20000
+    }
+    It '桁の大きすぎる右移動の後でも行は上限を超えない' {
+        $out = Invoke-Sanitize "$E[99999999999CY`r`n"
+        $out.Length | Should -BeLessOrEqual 20002
+        $out | Should -Match ('Y' + [char]13 + [char]10 + '$')
+    }
+    It '9999 桁を超える行でも右移動で戻らない' {
+        $out = Invoke-Sanitize (('x' * 12000) + "$E[CY`r`n")
+        $out | Should -Be (('x' * 12000) + " Y`r`n")
+    }
+    It '改行を受け取ると行番号が進み、同じ行番号への移動で前の行を上書きしない' {
+        Invoke-Sanitize "a$E[2;1Hb`r`nc$E[2;1Hd`r`n" | Should -Be "a`r`nb`r`nc`r`nd`r`n"
+    }
 }

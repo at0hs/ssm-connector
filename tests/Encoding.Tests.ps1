@@ -11,4 +11,10 @@ Describe 'ファイルの文字コード' {
         $bytes = [System.IO.File]::ReadAllBytes($Path)
         ($bytes[0..2] -join ',') | Should -Be '239,187,191'
     }
+    It '<Name> の改行は CRLF だけである (LF 単独の行がない)' -ForEach $files {
+        $bytes = [System.IO.File]::ReadAllBytes($Path)
+        $text = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        $lone = [regex]::Matches($text, '(?<!' + [char]13 + ')' + [char]10).Count
+        $lone | Should -Be 0
+    }
 }

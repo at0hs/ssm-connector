@@ -21,6 +21,10 @@ namespace Ssmc
         private const int MaxEscIntermediates = 16;
         // 桁やパラメーターの上限。極端に大きい値で巨大な空白を作らないようにする。
         private const int MaxParam = 9999;
+        // 1 行の最大長（コードポイント数）。これを超える文字は捨てる（折り返さない）。
+        // 改行のない巨大な出力や、挿入（ESC[n@）の繰り返しで、メモリや CPU を使い切らないための上限。
+        // MaxLine より長い行は、ログでは MaxLine で切り詰められる。
+        private const int MaxLine = 20000;
 
         private enum State
         {
@@ -37,6 +41,8 @@ namespace Ssmc
         private int column;
         // ESC[r;cH の行番号の追跡。最初は 1。
         private int currentRow = 1;
+        // 挿入する空白を作るための作業用の領域（呼び出しごとに確保しない）。
+        private readonly List<int> blanks = new List<int>();
 
         private State state = State.Normal;
         private readonly StringBuilder csi = new StringBuilder();
@@ -127,8 +133,10 @@ namespace Ssmc
             {
                 // LF は行を確定する。ConPTY は CRLF で出力するので、LF 単独の扱いは実質使われない。
                 // 単独で来た場合は、新しい行の桁を 0 に戻す（階段状に空白が入ってログを読みにくくしない）。
-                // 行番号の追跡は ESC[r;cH のときの比較だけに使うので、ここでは増やさない。
+                // 追跡している行番号は 1 つ進める（ESC[r;cH で同じ番号へ戻ったときに、上書きではなく改行にするため）。
+                // 画面の下端でのスクロールは追跡しないので、番号はずれうる。ずれた場合は上書きより改行を選ぶ。
                 ConfirmLine(output);
+                currentRow = Math.Min(currentRow + 1, MaxParam);
             }
             else if (c == '\r')
             {
@@ -312,12 +320,16 @@ namespace Ssmc
                 case '@':
                     if (column < line.Count)
                     {
-                        List<int> spaces = new List<int>();
-                        for (int i = 0; i < count; i++)
+                        int room = Math.Min(count, MaxLine - line.Count);
+                        if (room > 0)
                         {
-                            spaces.Add(' ');
+                            blanks.Clear();
+                            for (int i = 0; i < room; i++)
+                            {
+                                blanks.Add(' ');
+                            }
+                            line.InsertRange(column, blanks);
                         }
-                        line.InsertRange(column, spaces);
                     }
                     break;
                 case 'X':
@@ -331,10 +343,10 @@ namespace Ssmc
                     break;
                 case 'C':
                     // 行の終端を超える分の空白は、次に文字を書くときに埋める。
-                    column = Math.Min(MaxParam, column + count);
+                    column = Math.Min(MaxLine, column + count);
                     break;
                 case 'G':
-                    column = count - 1;
+                    column = Math.Min(MaxLine, count - 1);
                     break;
                 case 'H':
                 case 'f':
@@ -435,6 +447,11 @@ namespace Ssmc
 
         private void Put(int codePoint)
         {
+            if (column >= MaxLine)
+            {
+                // 1 行の上限を超える文字は捨てる。
+                return;
+            }
             if (column < line.Count)
             {
                 line[column] = codePoint;
