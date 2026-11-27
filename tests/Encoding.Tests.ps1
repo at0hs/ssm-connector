@@ -2,7 +2,7 @@
     $root = Split-Path -Parent $PSScriptRoot
     # 5.1 では -LiteralPath と -Include の併用で全ファイルが対象になるため、拡張子で絞り込む
     $files = @(Get-ChildItem -LiteralPath $root -Recurse -File |
-        Where-Object { $_.Extension -in '.ps1', '.psm1' } |
+        Where-Object { $_.Extension -in '.ps1', '.psm1', '.cs' } |
         ForEach-Object { @{ Path = $_.FullName; Name = $_.Name } })
 }
 
