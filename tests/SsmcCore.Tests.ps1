@@ -514,6 +514,34 @@ Describe 'Log: New-SsmcLogFile' {
         New-Item -ItemType Directory -Path $script:Dir | Out-Null
         Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'a*b.log' } | Should -Be 3
     }
+    It 'コロンを含むファイル名は終了コード 3 で、何も作らない (代替データストリームにしない)' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'p:x.log' } | Should -Be 3
+        Get-ErrorMessageOf { New-SsmcLogFile -Directory $script:Dir -FileName 'p:x.log' } | Should -BeLike "*$($script:Dir)*"
+        @(Get-ChildItem -LiteralPath $script:Dir -Force).Count | Should -Be 0
+        @(Get-Item -LiteralPath $script:Dir -Stream * -ErrorAction SilentlyContinue | Where-Object { $_.Stream -ne ':$DATA' }).Count | Should -Be 0
+    }
+    It '使えない文字を含むファイル名では出力先のフォルダも作らない' {
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'p:x.log' } | Should -Be 3
+        Test-Path -LiteralPath $script:Dir | Should -BeFalse
+    }
+    It 'パス区切りを含むファイル名は終了コード 3' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'a\b.log' } | Should -Be 3
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'a/b.log' } | Should -Be 3
+        @(Get-ChildItem -LiteralPath $script:Dir -Force).Count | Should -Be 0
+    }
+    It '予約名で始まるだけの名前は作れる (CONSOLE.log)' {
+        $file = New-SsmcLogFile -Directory $script:Dir -FileName 'CONSOLE.log'
+        $script:Opened += $file
+        Split-Path -Leaf $file.Path | Should -Be 'CONSOLE.log'
+    }
+    It '予約名は大文字小文字・拡張子にかかわらず終了コード 3 (con.LOG / COM1 / NUL.txt)' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'con.LOG' } | Should -Be 3
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'COM1' } | Should -Be 3
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'NUL.txt' } | Should -Be 3
+    }
     It '開いている間は同じ名前を作れず、別名になる (排他的に開く)' {
         $first = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
         $script:Opened += $first

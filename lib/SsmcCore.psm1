@@ -540,6 +540,15 @@ function New-SsmcLogFile {
     $fullDirectory = $Directory
     try {
         $fullDirectory = [System.IO.Path]::GetFullPath($Directory)
+    } catch {
+        throw (New-SsmcException -Message "ログの出力先が正しくありません: $Directory ($($_.Exception.Message))" -ExitCode 3)
+    }
+    # 使えない文字 (: * ? " < > | 制御文字とパス区切り) は、ディスクに触れる前に弾く。
+    # (: は NTFS の代替データストリームになり、PowerShell 7 では通ってしまうため)
+    if ($FileName.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0 -or $FileName -match '[\\/]') {
+        throw (New-SsmcException -Message "ログファイル名に使えない文字があります: $FileName (出力先: $fullDirectory)" -ExitCode 3)
+    }
+    try {
         if (-not [System.IO.Directory]::Exists($fullDirectory)) {
             [void][System.IO.Directory]::CreateDirectory($fullDirectory)
         }
@@ -572,6 +581,7 @@ function New-SsmcLogFile {
             # 同名のファイルがすでにある場合だけ、次の連番を試す
             # (New-Object が例外を包むので、元の例外を取り出して判定する)
             $cause = $_.Exception.GetBaseException()
+            # (失敗のあと存在確認までの間にファイルが消えた場合は、何も上書きせず終了コード 3 になる)
             if ($cause -is [System.IO.IOException] -and [System.IO.File]::Exists($path)) { continue }
             throw (New-SsmcException -Message "ログファイルを作成できません: $path ($($cause.Message))" -ExitCode 3)
         }
