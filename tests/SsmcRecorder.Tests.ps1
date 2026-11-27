@@ -1,7 +1,38 @@
-﻿BeforeAll {
+﻿BeforeDiscovery {
+    # Describe の -Skip は探索時に決まるため、型の読み込みもここで行う
+    if (-not ('Ssmc.SessionRecorder' -as [type])) {
+        Add-Type -Path (Join-Path $PSScriptRoot '..\lib\SsmcRecorder.cs')
+    }
+    $script:conPtySmoke = [Ssmc.SessionRecorder]::IsSupported()
+}
+
+BeforeAll {
     # 同じセッションで Add-Type を 2 回実行すると型の重複で失敗するため、未読み込みのときだけ実行する
     if (-not ('Ssmc.LogSanitizer' -as [type])) {
         Add-Type -Path (Join-Path $PSScriptRoot '..\lib\SsmcRecorder.cs')
+    }
+    # ログへの書き込みが必ず失敗するストリーム（ログ書き込み失敗のテスト用）
+    if (-not ('SsmcTestSupport.ThrowingStream' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+namespace SsmcTestSupport
+{
+    public sealed class ThrowingStream : Stream
+    {
+        public override bool CanRead { get { return false; } }
+        public override bool CanSeek { get { return false; } }
+        public override bool CanWrite { get { return true; } }
+        public override long Length { get { throw new NotSupportedException(); } }
+        public override long Position { get { throw new NotSupportedException(); } set { throw new NotSupportedException(); } }
+        public override void Flush() { }
+        public override int Read(byte[] buffer, int offset, int count) { throw new NotSupportedException(); }
+        public override long Seek(long offset, SeekOrigin origin) { throw new NotSupportedException(); }
+        public override void SetLength(long value) { throw new NotSupportedException(); }
+        public override void Write(byte[] buffer, int offset, int count) { throw new IOException("disk full"); }
+    }
+}
+'@
     }
     $script:E = [string][char]27
     $script:Bel = [string][char]7
@@ -218,5 +249,66 @@ Describe 'LogSanitizer の不正な入力' {
     }
     It '改行を受け取ると行番号が進み、同じ行番号への移動で前の行を上書きしない' {
         Invoke-Sanitize "a$E[2;1Hb`r`nc$E[2;1Hd`r`n" | Should -Be "a`r`nb`r`nc`r`nd`r`n"
+    }
+}
+
+# SessionRecorder.Run は実コンソールが要るため、対話の動作（キー入力、リサイズ、Ctrl+C）は自動テストしない（設計書 §8.2 の手動確認）。
+# ここでは、cmd.exe を ConPTY の中で動かして、出力のログへの記録と終了コードだけを確認する。
+Describe 'SessionRecorder.IsSupported' {
+    It '例外を投げずに真偽値を返す' {
+        [Ssmc.SessionRecorder]::IsSupported() | Should -BeOfType [bool]
+    }
+}
+
+Describe 'SessionRecorder.Run (ConPTY 実機)' -Skip:(-not $script:conPtySmoke) {
+    BeforeAll {
+        # ハングしても Pester が止まらないよう、別スレッドで実行して時間を区切る
+        function Invoke-RunWithTimeout {
+            param([string]$CommandLine, $Log, $Screen, [int]$TimeoutSeconds = 30)
+            $ps = [powershell]::Create()
+            try {
+                [void]$ps.AddScript({
+                    param($CommandLine, $Log, $Screen)
+                    [Ssmc.SessionRecorder]::Run($CommandLine, $Log, $Screen)
+                }).AddArgument($CommandLine).AddArgument($Log).AddArgument($Screen)
+                $async = $ps.BeginInvoke()
+                if (-not $async.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) {
+                    $ps.Stop()
+                    throw "Run が $TimeoutSeconds 秒以内に終わりませんでした。"
+                }
+                $output = $ps.EndInvoke($async)
+                if ($ps.HadErrors) { throw $ps.Streams.Error[0].Exception }
+                return $output[0]
+            } finally {
+                $ps.Dispose()
+            }
+        }
+    }
+    BeforeEach {
+        $script:log = [System.IO.MemoryStream]::new()
+        $script:screen = [System.IO.MemoryStream]::new()
+    }
+    It '出力を整形してログ（UTF-8、BOM なし）へ、画面用のストリームへはそのまま書く' {
+        $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c echo hello-conpty' -Log $script:log -Screen $script:screen
+        $result.ExitCode | Should -Be 0
+        $result.LogWriteFailed | Should -BeFalse
+        $bytes = $script:log.ToArray()
+        $bytes.Length | Should -BeGreaterThan 0
+        ($bytes[0..2] -join ',') | Should -Not -Be '239,187,191'
+        [System.Text.Encoding]::UTF8.GetString($bytes) | Should -BeLike '*hello-conpty*'
+        # 画面側には端末制御用の ESC 入りの生の出力が届く
+        [System.Text.Encoding]::UTF8.GetString($script:screen.ToArray()) | Should -BeLike '*hello-conpty*'
+        $script:screen.ToArray() -contains 27 | Should -BeTrue
+    }
+    It '子プロセスの終了コードを返す' {
+        $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c exit 7' -Log $script:log -Screen $script:screen
+        $result.ExitCode | Should -Be 7
+    }
+    It 'ログへの書き込みが失敗しても、セッションは続いて LogWriteFailed になる' {
+        $failing = [SsmcTestSupport.ThrowingStream]::new()
+        $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c echo hello-conpty' -Log $failing -Screen $script:screen
+        $result.ExitCode | Should -Be 0
+        $result.LogWriteFailed | Should -BeTrue
+        [System.Text.Encoding]::UTF8.GetString($script:screen.ToArray()) | Should -BeLike '*hello-conpty*'
     }
 }

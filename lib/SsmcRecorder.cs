@@ -5,7 +5,10 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 
 namespace Ssmc
 {
@@ -510,5 +513,773 @@ namespace Ssmc
             }
             return sb.ToString();
         }
+    }
+
+    /// <summary>SessionRecorder.Run の結果。</summary>
+    public sealed class RecorderResult
+    {
+        /// <summary>ConPTY の中で動かしたプロセスの終了コード。</summary>
+        public int ExitCode;
+        /// <summary>ログへの書き込みに失敗した（以降はログを書かずに画面への中継だけを続けた）。</summary>
+        public bool LogWriteFailed;
+    }
+
+    /// <summary>
+    /// コマンドを疑似コンソール（ConPTY）の中で動かし、出力を画面とログへ流す（設計書 3 章）。
+    /// 見た目と操作性は ConPTY なしのときと変わらない。ログは LogSanitizer で整形した文字だけを書く。
+    /// </summary>
+    public static class SessionRecorder
+    {
+        /// <summary>この Windows が ConPTY（kernel32 の CreatePseudoConsole）を持っているか。例外は投げない。</summary>
+        public static bool IsSupported()
+        {
+            try
+            {
+                IntPtr kernel32 = NativeMethods.GetModuleHandle("kernel32.dll");
+                if (kernel32 == IntPtr.Zero)
+                {
+                    return false;
+                }
+                return NativeMethods.GetProcAddress(kernel32, "CreatePseudoConsole") != IntPtr.Zero;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// commandLine を ConPTY の中で実行して終了を待つ。出力は実コンソールの標準出力へそのまま流し、
+        /// 同時に整形して log（UTF-8、BOM なし）へ書く。log は閉じない（呼び出し元が閉じる）。
+        /// 環境変数は現在のプロセスのものを引き継ぐ。
+        /// </summary>
+        public static RecorderResult Run(string commandLine, Stream log)
+        {
+            return Run(commandLine, log, null);
+        }
+
+        /// <summary>
+        /// Run の画面出力先を差し替えられる版。screen が null のときは実コンソールの標準出力へ書く。
+        /// 実コンソールでなくても動く（自動テスト用）。
+        /// </summary>
+        public static RecorderResult Run(string commandLine, Stream log, Stream screen)
+        {
+            if (string.IsNullOrEmpty(commandLine))
+            {
+                throw new ArgumentException("commandLine が空です。", "commandLine");
+            }
+            if (log == null)
+            {
+                throw new ArgumentNullException("log");
+            }
+            if (!IsSupported())
+            {
+                throw new InvalidOperationException("この Windows は ConPTY (CreatePseudoConsole) に対応していません（Windows 10 1809 以降が必要）。");
+            }
+
+            Stream output = screen;
+            if (output == null)
+            {
+                output = Console.OpenStandardOutput();
+            }
+            LogWriter logWriter = new LogWriter(log);
+            PtyRelay relay = new PtyRelay(output, logWriter);
+            RecorderResult result = new RecorderResult();
+            result.ExitCode = relay.Execute(commandLine);
+            result.LogWriteFailed = logWriter.Failed;
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// ConPTY が出したバイト列を、整形してログへ書く。書き込みごとに Flush する（異常終了しても失う分を少なくする）。
+    /// 書き込みに失敗したら（ディスクフルなど）、以降はログを書かない。セッション自体は止めない。
+    /// </summary>
+    internal sealed class LogWriter
+    {
+        private readonly Stream stream;
+        private readonly Encoding encoding = new UTF8Encoding(false);
+        // バイト列を任意の位置で区切って受け取るため、マルチバイト文字の途中は次の呼び出しまで保持する。
+        private readonly Decoder decoder = new UTF8Encoding(false).GetDecoder();
+        private readonly LogSanitizer sanitizer = new LogSanitizer();
+        private readonly object sync = new object();
+        private bool failed;
+
+        public LogWriter(Stream stream)
+        {
+            this.stream = stream;
+        }
+
+        public bool Failed
+        {
+            get
+            {
+                lock (sync)
+                {
+                    return failed;
+                }
+            }
+        }
+
+        public void Write(byte[] buffer, int count)
+        {
+            lock (sync)
+            {
+                if (failed)
+                {
+                    return;
+                }
+                try
+                {
+                    char[] chars = new char[decoder.GetCharCount(buffer, 0, count)];
+                    int charCount = decoder.GetChars(buffer, 0, count, chars, 0);
+                    Append(sanitizer.Feed(new string(chars, 0, charCount)));
+                }
+                catch (Exception)
+                {
+                    // IOException に限らず、ログに関する失敗はすべて「ログを諦めて画面への中継を続ける」にそろえる。
+                    failed = true;
+                }
+            }
+        }
+
+        /// <summary>保持している書きかけの行を書き出す。出力がすべて届いたあとに 1 回だけ呼ぶ。</summary>
+        public void Finish()
+        {
+            lock (sync)
+            {
+                if (failed)
+                {
+                    return;
+                }
+                try
+                {
+                    Append(sanitizer.Flush());
+                }
+                catch (Exception)
+                {
+                    failed = true;
+                }
+            }
+        }
+
+        private void Append(string text)
+        {
+            if (text.Length == 0)
+            {
+                return;
+            }
+            byte[] bytes = encoding.GetBytes(text);
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
+        }
+    }
+
+    /// <summary>
+    /// 実コンソールのモードの設定と復元、ウィンドウサイズの取得。
+    /// 標準入出力がコンソールでない場合（リダイレクト）は、モードに触らない。
+    /// </summary>
+    internal sealed class ConsoleModes
+    {
+        private const uint EnableProcessedOutput = 0x0001;
+        private const uint EnableVirtualTerminalProcessing = 0x0004;
+        private const uint DisableNewlineAutoReturn = 0x0008;
+        private const uint EnableInsertMode = 0x0020;
+        private const uint EnableQuickEditMode = 0x0040;
+        private const uint EnableExtendedFlags = 0x0080;
+        private const uint EnableVirtualTerminalInput = 0x0200;
+        private const uint CodePageUtf8 = 65001;
+
+        private readonly IntPtr inputHandle;
+        private readonly IntPtr outputHandle;
+        private readonly bool inputIsConsole;
+        private readonly bool outputIsConsole;
+        private uint inputMode;
+        private uint outputMode;
+        private uint outputCodePage;
+        private bool inputChanged;
+        private bool outputChanged;
+        private bool codePageChanged;
+
+        public ConsoleModes()
+        {
+            inputHandle = NativeMethods.GetStdHandle(-10);
+            outputHandle = NativeMethods.GetStdHandle(-11);
+            inputIsConsole = NativeMethods.GetConsoleMode(inputHandle, out inputMode);
+            outputIsConsole = NativeMethods.GetConsoleMode(outputHandle, out outputMode);
+        }
+
+        public IntPtr InputHandle
+        {
+            get { return inputHandle; }
+        }
+
+        public bool InputIsConsole
+        {
+            get { return inputIsConsole; }
+        }
+
+        public bool OutputIsConsole
+        {
+            get { return outputIsConsole; }
+        }
+
+        public void Apply()
+        {
+            if (outputIsConsole)
+            {
+                // ConPTY の出力は VT シーケンス入りの UTF-8 なので、実コンソールにそのまま解釈させる。
+                uint vt = outputMode | EnableProcessedOutput | EnableVirtualTerminalProcessing;
+                if (NativeMethods.SetConsoleMode(outputHandle, vt | DisableNewlineAutoReturn)
+                    || NativeMethods.SetConsoleMode(outputHandle, vt))
+                {
+                    outputChanged = true;
+                }
+                outputCodePage = NativeMethods.GetConsoleOutputCP();
+                if (NativeMethods.SetConsoleOutputCP(CodePageUtf8))
+                {
+                    codePageChanged = true;
+                }
+            }
+            if (inputIsConsole)
+            {
+                // 行入力・エコー・Ctrl+C の処理を切り、キー入力を VT シーケンスの文字として受け取って ConPTY へ渡す。
+                // Ctrl+C は 0x03 の文字として届くので、ssmc ではなくリモート側へ届く。
+                uint raw = EnableVirtualTerminalInput | EnableExtendedFlags | (inputMode & (EnableQuickEditMode | EnableInsertMode));
+                if (NativeMethods.SetConsoleMode(inputHandle, raw))
+                {
+                    inputChanged = true;
+                }
+            }
+        }
+
+        /// <summary>Apply で変えたものだけを元に戻す。何度呼んでもよい。</summary>
+        public void Restore()
+        {
+            if (inputChanged)
+            {
+                NativeMethods.SetConsoleMode(inputHandle, inputMode);
+                inputChanged = false;
+            }
+            if (outputChanged)
+            {
+                NativeMethods.SetConsoleMode(outputHandle, outputMode);
+                outputChanged = false;
+            }
+            if (codePageChanged)
+            {
+                NativeMethods.SetConsoleOutputCP(outputCodePage);
+                codePageChanged = false;
+            }
+        }
+
+        /// <summary>
+        /// 実コンソールの表示領域の大きさを取得する。取得できないとき（リダイレクトなど）は false を返し、120x30 を入れる。
+        /// </summary>
+        public bool TryGetWindowSize(out short width, out short height)
+        {
+            width = 120;
+            height = 30;
+            if (!outputIsConsole)
+            {
+                return false;
+            }
+            NativeMethods.CONSOLE_SCREEN_BUFFER_INFO info;
+            if (!NativeMethods.GetConsoleScreenBufferInfo(outputHandle, out info))
+            {
+                return false;
+            }
+            int w = info.srWindow.Right - info.srWindow.Left + 1;
+            int h = info.srWindow.Bottom - info.srWindow.Top + 1;
+            if (w <= 0 || h <= 0)
+            {
+                return false;
+            }
+            width = (short)w;
+            height = (short)h;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// ConPTY を 1 つ作り、その中でコマンドを動かして、入出力を実コンソールとの間で中継する。1 回の Execute だけに使う。
+    /// 失敗や例外のときも、ハンドル・スレッド・疑似コンソール・コンソールモードを後始末する。
+    /// </summary>
+    internal sealed class PtyRelay
+    {
+        private const uint WaitTimeout = 258;
+        private const uint ExtendedStartupInfoPresent = 0x00080000;
+        private const uint CreateUnicodeEnvironment = 0x00000400;
+        private const int StartfUseStdHandles = 0x00000100;
+        private static readonly IntPtr ProcThreadAttributePseudoConsole = (IntPtr)0x00020016;
+        // 終了の確認とウィンドウサイズの確認の間隔（ミリ秒）
+        private const int PollIntervalMs = 200;
+
+        private readonly Stream screen;
+        private readonly LogWriter log;
+        private readonly ConsoleModes console = new ConsoleModes();
+
+        // ConPTY への入力（書き込み側）と、ConPTY からの出力（読み取り側）。子側の端は ConPTY が持つので、作成後に閉じる。
+        private IntPtr inputWrite = IntPtr.Zero;
+        private IntPtr outputRead = IntPtr.Zero;
+        private IntPtr pseudoConsole = IntPtr.Zero;
+        private IntPtr attributeList = IntPtr.Zero;
+        private NativeMethods.PROCESS_INFORMATION process;
+        private bool processCreated;
+        private Thread outputThread;
+        private Thread inputThread;
+        private volatile bool stopping;
+        private bool screenFailed;
+
+        public PtyRelay(Stream screen, LogWriter log)
+        {
+            this.screen = screen;
+            this.log = log;
+        }
+
+        public int Execute(string commandLine)
+        {
+            try
+            {
+                console.Apply();
+                short width;
+                short height;
+                console.TryGetWindowSize(out width, out height);
+
+                CreatePseudoConsoleWithPipes(width, height);
+                // 出力は、疑似コンソールを作ったらすぐ読み始める（読まないと ConPTY が詰まることがある）。
+                outputThread = StartThread(CopyOutput);
+                StartProcess(commandLine);
+                if (console.InputIsConsole)
+                {
+                    inputThread = StartThread(ForwardInput);
+                }
+
+                WaitForExit(width, height);
+                int exitCode = ReadExitCode();
+
+                // 子が終了しても出力側のパイプは閉じない。疑似コンソールを閉じると残りの出力が吐き出されて EOF になる。
+                Shutdown();
+                if (outputThread == null || !outputThread.IsAlive)
+                {
+                    log.Finish();
+                }
+                return exitCode;
+            }
+            finally
+            {
+                Shutdown();
+                ReleaseHandles();
+                console.Restore();
+            }
+        }
+
+        private static Thread StartThread(ThreadStart start)
+        {
+            Thread thread = new Thread(start);
+            thread.IsBackground = true;
+            thread.Start();
+            return thread;
+        }
+
+        private void CreatePseudoConsoleWithPipes(short width, short height)
+        {
+            IntPtr inputRead = IntPtr.Zero;
+            IntPtr outputWrite = IntPtr.Zero;
+            try
+            {
+                if (!NativeMethods.CreatePipe(out inputRead, out inputWrite, IntPtr.Zero, 0))
+                {
+                    throw new InvalidOperationException("CreatePipe(入力) に失敗: " + Marshal.GetLastWin32Error());
+                }
+                if (!NativeMethods.CreatePipe(out outputRead, out outputWrite, IntPtr.Zero, 0))
+                {
+                    throw new InvalidOperationException("CreatePipe(出力) に失敗: " + Marshal.GetLastWin32Error());
+                }
+                int hr = NativeMethods.CreatePseudoConsole(new NativeMethods.COORD(width, height), inputRead, outputWrite, 0, out pseudoConsole);
+                if (hr != 0)
+                {
+                    pseudoConsole = IntPtr.Zero;
+                    throw new InvalidOperationException("CreatePseudoConsole に失敗: HRESULT 0x" + hr.ToString("X8"));
+                }
+            }
+            finally
+            {
+                // 子側の端は ConPTY が複製して持つ。こちらが持ち続けると、終了時に EOF が届かない。
+                if (inputRead != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(inputRead);
+                }
+                if (outputWrite != IntPtr.Zero)
+                {
+                    NativeMethods.CloseHandle(outputWrite);
+                }
+            }
+        }
+
+        private void StartProcess(string commandLine)
+        {
+            IntPtr listSize = IntPtr.Zero;
+            NativeMethods.InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref listSize);
+            attributeList = Marshal.AllocHGlobal(listSize);
+            if (!NativeMethods.InitializeProcThreadAttributeList(attributeList, 1, 0, ref listSize))
+            {
+                Marshal.FreeHGlobal(attributeList);
+                attributeList = IntPtr.Zero;
+                throw new InvalidOperationException("InitializeProcThreadAttributeList に失敗: " + Marshal.GetLastWin32Error());
+            }
+            if (!NativeMethods.UpdateProcThreadAttribute(attributeList, 0, ProcThreadAttributePseudoConsole, pseudoConsole, (IntPtr)IntPtr.Size, IntPtr.Zero, IntPtr.Zero))
+            {
+                throw new InvalidOperationException("UpdateProcThreadAttribute に失敗: " + Marshal.GetLastWin32Error());
+            }
+
+            NativeMethods.STARTUPINFOEX startupInfo = new NativeMethods.STARTUPINFOEX();
+            startupInfo.StartupInfo.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFOEX));
+            startupInfo.lpAttributeList = attributeList;
+            startupInfo.StartupInfo.dwFlags = StartfUseStdHandles;
+
+            // lpEnvironment を渡さないので、このプロセスの環境変数（認証情報を含む）がそのまま子へ引き継がれる。
+            // ハンドルは継承しない（bInheritHandles = false）。標準入出力は ConPTY のものだけになる。
+            StringBuilder buffer = new StringBuilder(commandLine);
+            if (!NativeMethods.CreateProcess(null, buffer, IntPtr.Zero, IntPtr.Zero, false,
+                    ExtendedStartupInfoPresent | CreateUnicodeEnvironment, IntPtr.Zero, null, ref startupInfo, out process))
+            {
+                throw new InvalidOperationException("CreateProcess に失敗: " + Marshal.GetLastWin32Error());
+            }
+            processCreated = true;
+        }
+
+        // 子プロセスの終了を待ちながら、実コンソールの大きさが変わったら ConPTY の大きさを合わせる。
+        private void WaitForExit(short width, short height)
+        {
+            short currentWidth = width;
+            short currentHeight = height;
+            while (NativeMethods.WaitForSingleObject(process.hProcess, PollIntervalMs) == WaitTimeout)
+            {
+                if (!console.OutputIsConsole)
+                {
+                    continue;
+                }
+                short w;
+                short h;
+                if (console.TryGetWindowSize(out w, out h) && (w != currentWidth || h != currentHeight))
+                {
+                    NativeMethods.ResizePseudoConsole(pseudoConsole, new NativeMethods.COORD(w, h));
+                    currentWidth = w;
+                    currentHeight = h;
+                }
+            }
+        }
+
+        private int ReadExitCode()
+        {
+            uint code;
+            if (NativeMethods.GetExitCodeProcess(process.hProcess, out code))
+            {
+                return unchecked((int)code);
+            }
+            return -1;
+        }
+
+        // ConPTY の出力を、画面へそのまま書き、ログへ整形して書く。
+        private void CopyOutput()
+        {
+            byte[] buffer = new byte[8192];
+            while (true)
+            {
+                uint read;
+                if (!NativeMethods.ReadFile(outputRead, buffer, (uint)buffer.Length, out read, IntPtr.Zero) || read == 0)
+                {
+                    break;
+                }
+                WriteToScreen(buffer, (int)read);
+                log.Write(buffer, (int)read);
+            }
+        }
+
+        private void WriteToScreen(byte[] buffer, int count)
+        {
+            if (screenFailed)
+            {
+                return;
+            }
+            try
+            {
+                screen.Write(buffer, 0, count);
+                screen.Flush();
+            }
+            catch (Exception)
+            {
+                // 画面（コンソールが閉じられたなど）へ書けなくなっても、ログへの記録と子の終了待ちは続ける。
+                screenFailed = true;
+            }
+        }
+
+        // 実コンソールのキー入力を、UTF-8 にして ConPTY へ渡す。VT 入力モードなので、矢印キーなども文字の列として届く。
+        private void ForwardInput()
+        {
+            Encoder encoder = new UTF8Encoding(false).GetEncoder();
+            NativeMethods.INPUT_RECORD[] records = new NativeMethods.INPUT_RECORD[128];
+            while (!stopping)
+            {
+                // 入力がないときも 100 ms ごとに stopping を確認できるよう、待ってから読む。
+                if (NativeMethods.WaitForSingleObject(console.InputHandle, 100) != 0)
+                {
+                    continue;
+                }
+                uint count;
+                if (!NativeMethods.ReadConsoleInput(console.InputHandle, records, (uint)records.Length, out count))
+                {
+                    break;
+                }
+                List<char> chars = new List<char>();
+                for (int i = 0; i < (int)count; i++)
+                {
+                    NativeMethods.INPUT_RECORD r = records[i];
+                    // 1 = KEY_EVENT。キーを離したイベントと、文字を持たないキー（Shift 単独など）は読み捨てる。
+                    if (r.EventType != 1 || r.bKeyDown == 0 || r.UnicodeChar == 0)
+                    {
+                        continue;
+                    }
+                    int repeat = r.wRepeatCount < 1 ? 1 : r.wRepeatCount;
+                    for (int k = 0; k < repeat; k++)
+                    {
+                        chars.Add((char)r.UnicodeChar);
+                    }
+                }
+                if (chars.Count == 0)
+                {
+                    continue;
+                }
+                char[] array = chars.ToArray();
+                byte[] bytes = new byte[Encoding.UTF8.GetMaxByteCount(array.Length)];
+                // サロゲートペアが 2 回の読み取りに分かれても壊れないよう、Encoder を使い回す。
+                int byteCount = encoder.GetBytes(array, 0, array.Length, bytes, 0, false);
+                WriteToChild(bytes, byteCount);
+            }
+        }
+
+        private void WriteToChild(byte[] data, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                byte[] chunk = data;
+                if (offset > 0)
+                {
+                    chunk = new byte[count - offset];
+                    Array.Copy(data, offset, chunk, 0, chunk.Length);
+                }
+                uint written;
+                if (!NativeMethods.WriteFile(inputWrite, chunk, (uint)(count - offset), out written, IntPtr.Zero) || written == 0)
+                {
+                    return;
+                }
+                offset += (int)written;
+            }
+        }
+
+        /// <summary>
+        /// 入力の転送を止め、疑似コンソールを閉じて、出力スレッドが最後まで読むのを待つ（待ちには上限がある）。何度呼んでもよい。
+        /// </summary>
+        private void Shutdown()
+        {
+            stopping = true;
+            if (pseudoConsole != IntPtr.Zero)
+            {
+                // 出力スレッドが読み続けている間に閉じる。閉じると ConPTY が残りの出力を吐き出し、パイプが EOF になる。
+                NativeMethods.ClosePseudoConsole(pseudoConsole);
+                pseudoConsole = IntPtr.Zero;
+            }
+            if (outputThread != null)
+            {
+                outputThread.Join(3000);
+            }
+            if (inputThread != null)
+            {
+                inputThread.Join(500);
+            }
+        }
+
+        private void ReleaseHandles()
+        {
+            if (attributeList != IntPtr.Zero)
+            {
+                NativeMethods.DeleteProcThreadAttributeList(attributeList);
+                Marshal.FreeHGlobal(attributeList);
+                attributeList = IntPtr.Zero;
+            }
+            if (processCreated)
+            {
+                NativeMethods.CloseHandle(process.hThread);
+                NativeMethods.CloseHandle(process.hProcess);
+                processCreated = false;
+            }
+            // スレッドが止まらなかった場合は、読み書き中のハンドルを閉じずに残す（閉じるより安全）。
+            if (inputWrite != IntPtr.Zero && (inputThread == null || !inputThread.IsAlive))
+            {
+                NativeMethods.CloseHandle(inputWrite);
+                inputWrite = IntPtr.Zero;
+            }
+            if (outputRead != IntPtr.Zero && (outputThread == null || !outputThread.IsAlive))
+            {
+                NativeMethods.CloseHandle(outputRead);
+                outputRead = IntPtr.Zero;
+            }
+        }
+    }
+
+    /// <summary>kernel32 の宣言。</summary>
+    internal static class NativeMethods
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct COORD
+        {
+            public short X;
+            public short Y;
+
+            public COORD(short x, short y)
+            {
+                X = x;
+                Y = y;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct SMALL_RECT
+        {
+            public short Left;
+            public short Top;
+            public short Right;
+            public short Bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct CONSOLE_SCREEN_BUFFER_INFO
+        {
+            public COORD dwSize;
+            public COORD dwCursorPosition;
+            public ushort wAttributes;
+            public SMALL_RECT srWindow;
+            public COORD dwMaximumWindowSize;
+        }
+
+        // INPUT_RECORD のうちキーイベント（KEY_EVENT_RECORD）の部分だけを定義する。全体のサイズは 20 バイト。
+        [StructLayout(LayoutKind.Explicit, Size = 20)]
+        internal struct INPUT_RECORD
+        {
+            [FieldOffset(0)] public ushort EventType;
+            [FieldOffset(4)] public int bKeyDown;
+            [FieldOffset(8)] public ushort wRepeatCount;
+            [FieldOffset(10)] public ushort wVirtualKeyCode;
+            [FieldOffset(12)] public ushort wVirtualScanCode;
+            [FieldOffset(14)] public ushort UnicodeChar;
+            [FieldOffset(16)] public uint dwControlKeyState;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct STARTUPINFO
+        {
+            public int cb;
+            public IntPtr lpReserved;
+            public IntPtr lpDesktop;
+            public IntPtr lpTitle;
+            public int dwX;
+            public int dwY;
+            public int dwXSize;
+            public int dwYSize;
+            public int dwXCountChars;
+            public int dwYCountChars;
+            public int dwFillAttribute;
+            public int dwFlags;
+            public short wShowWindow;
+            public short cbReserved2;
+            public IntPtr lpReserved2;
+            public IntPtr hStdInput;
+            public IntPtr hStdOutput;
+            public IntPtr hStdError;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct STARTUPINFOEX
+        {
+            public STARTUPINFO StartupInfo;
+            public IntPtr lpAttributeList;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        internal struct PROCESS_INFORMATION
+        {
+            public IntPtr hProcess;
+            public IntPtr hThread;
+            public int dwProcessId;
+            public int dwThreadId;
+        }
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        internal static extern IntPtr GetModuleHandle(string lpModuleName);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Ansi, ExactSpelling = true)]
+        internal static extern IntPtr GetProcAddress(IntPtr hModule, string lpProcName);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool CreatePipe(out IntPtr hReadPipe, out IntPtr hWritePipe, IntPtr lpPipeAttributes, uint nSize);
+
+        [DllImport("kernel32.dll")]
+        internal static extern int CreatePseudoConsole(COORD size, IntPtr hInput, IntPtr hOutput, uint dwFlags, out IntPtr phPC);
+
+        [DllImport("kernel32.dll")]
+        internal static extern int ResizePseudoConsole(IntPtr hPC, COORD size);
+
+        [DllImport("kernel32.dll")]
+        internal static extern void ClosePseudoConsole(IntPtr hPC);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool InitializeProcThreadAttributeList(IntPtr lpAttributeList, int dwAttributeCount, int dwFlags, ref IntPtr lpSize);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool UpdateProcThreadAttribute(IntPtr lpAttributeList, uint dwFlags, IntPtr attribute, IntPtr lpValue, IntPtr cbSize, IntPtr lpPreviousValue, IntPtr lpReturnSize);
+
+        [DllImport("kernel32.dll")]
+        internal static extern void DeleteProcThreadAttributeList(IntPtr lpAttributeList);
+
+        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode, EntryPoint = "CreateProcessW")]
+        internal static extern bool CreateProcess(string lpApplicationName, StringBuilder lpCommandLine, IntPtr lpProcessAttributes, IntPtr lpThreadAttributes, bool bInheritHandles, uint dwCreationFlags, IntPtr lpEnvironment, string lpCurrentDirectory, ref STARTUPINFOEX lpStartupInfo, out PROCESS_INFORMATION lpProcessInformation);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool CloseHandle(IntPtr hObject);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool ReadFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToRead, out uint lpNumberOfBytesRead, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool WriteFile(IntPtr hFile, byte[] lpBuffer, uint nNumberOfBytesToWrite, out uint lpNumberOfBytesWritten, IntPtr lpOverlapped);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool GetConsoleScreenBufferInfo(IntPtr hConsoleOutput, out CONSOLE_SCREEN_BUFFER_INFO lpConsoleScreenBufferInfo);
+
+        [DllImport("kernel32.dll")]
+        internal static extern uint GetConsoleOutputCP();
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        internal static extern bool SetConsoleOutputCP(uint wCodePageID);
+
+        [DllImport("kernel32.dll", SetLastError = true, EntryPoint = "ReadConsoleInputW")]
+        internal static extern bool ReadConsoleInput(IntPtr hConsoleInput, [Out] INPUT_RECORD[] lpBuffer, uint nLength, out uint lpNumberOfEventsRead);
     }
 }
