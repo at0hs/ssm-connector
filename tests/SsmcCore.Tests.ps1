@@ -223,6 +223,183 @@ Describe 'Config: Merge-SsmcConfig' {
     }
 }
 
+Describe 'Log: ConvertTo-SsmcLogSetting' {
+    BeforeAll {
+        function Get-ExitCodeOf {
+            param([scriptblock]$Script)
+            try { & $Script } catch { return $_.Exception.Data['SsmcExitCode'] }
+            return $null
+        }
+    }
+    AfterEach {
+        Remove-Item Env:\SSMC_TEST_DIR -ErrorAction SilentlyContinue
+    }
+    It '何も指定しなければ既定値になる' {
+        $setting = ConvertTo-SsmcLogSetting
+        $setting.Enabled | Should -BeFalse
+        $setting.Directory | Should -Be (Join-Path $env:USERPROFILE 'Documents\ssmc-logs')
+        $setting.FileNamePattern | Should -Be '{date}_{time}_{env}_{name}.log'
+    }
+    It '空の log オブジェクトでも既定値になる' {
+        $setting = ConvertTo-SsmcLogSetting -DefaultsLog ([ordered]@{}) -UserLog ([ordered]@{})
+        $setting.Enabled | Should -BeFalse
+        $setting.FileNamePattern | Should -Be '{date}_{time}_{env}_{name}.log'
+    }
+    It '項目ごとに 個人設定 → 共通設定 → 既定値 の順で決める' {
+        $shared = [ordered]@{ enabled = $true; directory = 'D:\shared'; fileNamePattern = '{id}.log' }
+        $user = [ordered]@{ directory = 'E:\mine' }
+        $setting = ConvertTo-SsmcLogSetting -DefaultsLog $shared -UserLog $user
+        $setting.Enabled | Should -BeTrue
+        $setting.Directory | Should -Be 'E:\mine'
+        $setting.FileNamePattern | Should -Be '{id}.log'
+    }
+    It '個人設定の enabled=false が共通設定の true を上書きする' {
+        $setting = ConvertTo-SsmcLogSetting -DefaultsLog ([ordered]@{ enabled = $true }) -UserLog ([ordered]@{ enabled = $false })
+        $setting.Enabled | Should -BeFalse
+    }
+    It 'directory の環境変数を展開する' {
+        $env:SSMC_TEST_DIR = 'C:\base'
+        $setting = ConvertTo-SsmcLogSetting -UserLog ([ordered]@{ directory = '%SSMC_TEST_DIR%\logs' })
+        $setting.Directory | Should -Be 'C:\base\logs'
+    }
+    It 'UNC パスとスラッシュ区切りのドライブパスを受け付ける' {
+        (ConvertTo-SsmcLogSetting -UserLog ([ordered]@{ directory = '\\server\share\logs' })).Directory | Should -Be '\\server\share\logs'
+        (ConvertTo-SsmcLogSetting -UserLog ([ordered]@{ directory = 'C:/logs' })).Directory | Should -Be 'C:/logs'
+    }
+    It '<name> は終了コード 1 で失敗する' -ForEach @(
+        @{ name = 'enabled が文字列 "true"'; log = [ordered]@{ enabled = 'true' } }
+        @{ name = 'enabled が数値 1'; log = [ordered]@{ enabled = 1 } }
+        @{ name = 'directory が空文字'; log = [ordered]@{ directory = '' } }
+        @{ name = 'directory が数値'; log = [ordered]@{ directory = 123 } }
+        @{ name = 'directory が相対パス logs'; log = [ordered]@{ directory = 'logs' } }
+        @{ name = 'directory が相対パス .\logs'; log = [ordered]@{ directory = '.\logs' } }
+        @{ name = '未定義の環境変数を含む directory'; log = [ordered]@{ directory = '%SSMC_TEST_UNDEFINED_VAR%\logs' } }
+        @{ name = 'fileNamePattern が空文字'; log = [ordered]@{ fileNamePattern = '' } }
+        @{ name = 'fileNamePattern が数値'; log = [ordered]@{ fileNamePattern = 5 } }
+        @{ name = 'fileNamePattern に未知の変数'; log = [ordered]@{ fileNamePattern = '{foo}.log' } }
+    ) {
+        Get-ExitCodeOf { ConvertTo-SsmcLogSetting -UserLog $log } | Should -Be 1
+        Get-ExitCodeOf { ConvertTo-SsmcLogSetting -DefaultsLog $log } | Should -Be 1
+    }
+}
+
+Describe 'Log: Assert-SsmcLogPattern' {
+    BeforeAll {
+        function Get-ExitCodeOf {
+            param([scriptblock]$Script)
+            try { & $Script } catch { return $_.Exception.Data['SsmcExitCode'] }
+            return $null
+        }
+    }
+    It '使える変数を含むパターンは通る' {
+        { Assert-SsmcLogPattern -Pattern '{date}-{id}.txt' } | Should -Not -Throw
+        { Assert-SsmcLogPattern -Pattern '{date}_{time}_{env}_{name}.log' } | Should -Not -Throw
+    }
+    It '<pattern> は終了コード 1 で失敗する' -ForEach @(
+        @{ pattern = '{foo}' }
+        @{ pattern = '{Date}.log' }
+        @{ pattern = 'a\b.log' }
+        @{ pattern = 'a/b.log' }
+        @{ pattern = '' }
+    ) {
+        Get-ExitCodeOf { Assert-SsmcLogPattern -Pattern $pattern } | Should -Be 1
+    }
+}
+
+Describe 'Log: Resolve-SsmcLogOption' {
+    BeforeAll {
+        function Get-ExitCodeOf {
+            param([scriptblock]$Script)
+            try { & $Script } catch { return $_.Exception.Data['SsmcExitCode'] }
+            return $null
+        }
+        function New-TestLogSetting {
+            param([bool]$Enabled = $false)
+            [pscustomobject]@{ Enabled = $Enabled; Directory = 'D:\logs'; FileNamePattern = '{id}.log' }
+        }
+    }
+    It '引数なしは設定のとおり' {
+        $option = Resolve-SsmcLogOption -Setting (New-TestLogSetting -Enabled $true)
+        $option.Enabled | Should -BeTrue
+        $option.Directory | Should -Be 'D:\logs'
+        $option.FileNamePattern | Should -Be '{id}.log'
+        $option.Explicit | Should -BeFalse
+        (Resolve-SsmcLogOption -Setting (New-TestLogSetting)).Enabled | Should -BeFalse
+    }
+    It '-Log で有効になり、明示指定として扱う' {
+        $option = Resolve-SsmcLogOption -Setting (New-TestLogSetting) -Log
+        $option.Enabled | Should -BeTrue
+        $option.Explicit | Should -BeTrue
+        $option.Directory | Should -Be 'D:\logs'
+    }
+    It '-LogDir で有効になり、出力先が置き換わる' {
+        $option = Resolve-SsmcLogOption -Setting (New-TestLogSetting) -LogDir 'C:\x'
+        $option.Enabled | Should -BeTrue
+        $option.Directory | Should -Be 'C:\x'
+        $option.Explicit | Should -BeTrue
+    }
+    It '-LogDir の環境変数を展開する' {
+        $env:SSMC_TEST_DIR = 'C:\base'
+        try {
+            (Resolve-SsmcLogOption -Setting (New-TestLogSetting) -LogDir '%SSMC_TEST_DIR%\l').Directory | Should -Be 'C:\base\l'
+        } finally {
+            Remove-Item Env:\SSMC_TEST_DIR -ErrorAction SilentlyContinue
+        }
+    }
+    It '-NoLog で設定が有効でも無効になる' {
+        $option = Resolve-SsmcLogOption -Setting (New-TestLogSetting -Enabled $true) -NoLog
+        $option.Enabled | Should -BeFalse
+        $option.Explicit | Should -BeFalse
+    }
+    It '-NoLog と -Log／-LogDir の同時指定は終了コード 1' {
+        Get-ExitCodeOf { Resolve-SsmcLogOption -Setting (New-TestLogSetting) -Log -NoLog } | Should -Be 1
+        Get-ExitCodeOf { Resolve-SsmcLogOption -Setting (New-TestLogSetting) -LogDir 'C:\x' -NoLog } | Should -Be 1
+    }
+    It '-LogDir が相対パスなら終了コード 1' {
+        Get-ExitCodeOf { Resolve-SsmcLogOption -Setting (New-TestLogSetting) -LogDir 'logs' } | Should -Be 1
+    }
+}
+
+Describe 'Config: Merge-SsmcConfig の log' {
+    BeforeAll {
+        function New-LogTestShared {
+            [ordered]@{
+                version      = 1
+                defaults     = [ordered]@{ region = 'ap-northeast-1'; credentialTtlMinutes = 60 }
+                environments = [ordered]@{
+                    dev = [ordered]@{ displayName = '開発'; roleArn = 'arn:aws:iam::111111111111:role/Operator' }
+                }
+            }
+        }
+    }
+    It 'log の設定がなければ既定値になる' {
+        $log = (Merge-SsmcConfig -Shared (New-LogTestShared) -User ([ordered]@{})).Log
+        $log.Enabled | Should -BeFalse
+        $log.FileNamePattern | Should -Be '{date}_{time}_{env}_{name}.log'
+    }
+    It '共通設定 defaults.log と個人設定 log を項目ごとに合成する' {
+        $shared = New-LogTestShared
+        $shared['defaults']['log'] = [ordered]@{ enabled = $true; directory = 'D:\shared' }
+        $user = [ordered]@{ log = [ordered]@{ directory = 'E:\mine' } }
+        $log = (Merge-SsmcConfig -Shared $shared -User $user).Log
+        $log.Enabled | Should -BeTrue
+        $log.Directory | Should -Be 'E:\mine'
+    }
+    It 'log が連想配列でなければ終了コード 1 で失敗する' {
+        $shared = New-LogTestShared
+        $shared['defaults']['log'] = 'on'
+        $err = { Merge-SsmcConfig -Shared $shared -User ([ordered]@{}) } | Should -Throw -ExpectedMessage '*log*' -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+        $err = { Merge-SsmcConfig -Shared (New-LogTestShared) -User ([ordered]@{ log = 1 }) } | Should -Throw -ExpectedMessage '*log*' -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+    }
+    It 'log の項目が不正なら終了コード 1 で失敗する' {
+        $user = [ordered]@{ log = [ordered]@{ enabled = 'yes' } }
+        $err = { Merge-SsmcConfig -Shared (New-LogTestShared) -User $user } | Should -Throw -ExpectedMessage '*enabled*' -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 1
+    }
+}
+
 Describe 'Config: Get-SsmcSharedConfigPath' {
     It 'テスト用の共通設定がなければ ssmc.shared.json を返す' {
         $dir = Join-Path $TestDrive 'normal'

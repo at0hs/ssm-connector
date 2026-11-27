@@ -330,10 +330,21 @@ function Merge-SsmcConfig {
         $presets[$name] = ConvertTo-SsmcPreset -Name $name -Raw $rawPresets[$name] -Environments $environments
     }
 
+    $defaultsLog = $defaults['log']
+    if ($null -ne $defaultsLog -and $defaultsLog -isnot [System.Collections.IDictionary]) {
+        throw (New-SsmcException -Message '共通設定の defaults.log はオブジェクトで指定してください。' -ExitCode 1)
+    }
+    $userLog = $User['log']
+    if ($null -ne $userLog -and $userLog -isnot [System.Collections.IDictionary]) {
+        throw (New-SsmcException -Message '個人設定の log はオブジェクトで指定してください。' -ExitCode 1)
+    }
+    $log = ConvertTo-SsmcLogSetting -DefaultsLog $defaultsLog -UserLog $userLog
+
     return [pscustomobject]@{
         CredentialTtlMinutes = [int]$ttl
         Environments         = $environments
         Presets              = $presets
+        Log                  = $log
     }
 }
 
@@ -398,6 +409,105 @@ function Resolve-SsmcRequest {
         throw (New-SsmcException -Message '-RemoteHost を使うときは -LocalPort と -RemotePort も指定してください。' -ExitCode 1)
     }
     return $request
+}
+#endregion
+
+#region Log
+$script:LogPatternVariables = @('{date}', '{time}', '{env}', '{name}', '{id}')
+$script:DefaultLogDirectory = '%USERPROFILE%\Documents\ssmc-logs'
+$script:DefaultLogFileNamePattern = '{date}_{time}_{env}_{name}.log'
+
+function Resolve-SsmcLogDirectory {
+    param(
+        [Parameter(Mandatory)]$Value,
+        [Parameter(Mandatory)][string]$Label
+    )
+    if ($Value -isnot [string] -or [string]::IsNullOrWhiteSpace($Value)) {
+        throw (New-SsmcException -Message "$Label は空でない文字列で指定してください。" -ExitCode 1)
+    }
+    $expanded = [Environment]::ExpandEnvironmentVariables($Value)
+    # 展開後は X:\ ・ X:/ 形式のドライブパス、または \\ 始まりの UNC パスだけを受け付ける
+    if ($expanded -notmatch '^([A-Za-z]:[\\/]|\\\\)') {
+        throw (New-SsmcException -Message "$Label は絶対パスで指定してください: $Value" -ExitCode 1)
+    }
+    return $expanded
+}
+
+function Assert-SsmcLogPattern {
+    param([string]$Pattern)
+    if ([string]::IsNullOrWhiteSpace($Pattern)) {
+        throw (New-SsmcException -Message 'fileNamePattern は空でない文字列で指定してください。' -ExitCode 1)
+    }
+    if ($Pattern.Contains('\') -or $Pattern.Contains('/')) {
+        throw (New-SsmcException -Message "fileNamePattern にパス区切り (\ /) は使えません: $Pattern" -ExitCode 1)
+    }
+    foreach ($match in [regex]::Matches($Pattern, '\{[^{}]*\}')) {
+        if ($match.Value -cnotin $script:LogPatternVariables) {
+            throw (New-SsmcException -Message "fileNamePattern に使えない変数があります: $($match.Value) (使えるのは $($script:LogPatternVariables -join ' ') です)" -ExitCode 1)
+        }
+    }
+}
+
+function ConvertTo-SsmcLogSetting {
+    param(
+        [System.Collections.IDictionary]$DefaultsLog = $null,
+        [System.Collections.IDictionary]$UserLog = $null
+    )
+    $enabled = $false
+    $directory = Resolve-SsmcLogDirectory -Value $script:DefaultLogDirectory -Label 'log.directory'
+    $pattern = $script:DefaultLogFileNamePattern
+    # 優先順位の低い順 (共通設定 → 個人設定) に、書かれている項目だけを検証して上書きする
+    foreach ($source in @($DefaultsLog, $UserLog)) {
+        if ($null -eq $source) { continue }
+        if ($null -ne $source['enabled']) {
+            if ($source['enabled'] -isnot [bool]) {
+                throw (New-SsmcException -Message 'log.enabled は true または false で指定してください。' -ExitCode 1)
+            }
+            $enabled = $source['enabled']
+        }
+        if ($null -ne $source['directory']) {
+            $directory = Resolve-SsmcLogDirectory -Value $source['directory'] -Label 'log.directory'
+        }
+        if ($null -ne $source['fileNamePattern']) {
+            if ($source['fileNamePattern'] -isnot [string]) {
+                throw (New-SsmcException -Message 'log.fileNamePattern は空でない文字列で指定してください。' -ExitCode 1)
+            }
+            Assert-SsmcLogPattern -Pattern $source['fileNamePattern']
+            $pattern = $source['fileNamePattern']
+        }
+    }
+    return [pscustomobject]@{
+        Enabled         = [bool]$enabled
+        Directory       = $directory
+        FileNamePattern = $pattern
+    }
+}
+
+function Resolve-SsmcLogOption {
+    param(
+        [Parameter(Mandatory)]$Setting,
+        [switch]$Log,
+        [string]$LogDir,
+        [switch]$NoLog
+    )
+    $hasLogDir = -not [string]::IsNullOrEmpty($LogDir)
+    $explicit = ($Log -or $hasLogDir)
+    if ($NoLog -and $explicit) {
+        throw (New-SsmcException -Message '-NoLog は -Log / -LogDir と同時に指定できません。' -ExitCode 1)
+    }
+    $enabled = $Setting.Enabled
+    $directory = $Setting.Directory
+    if ($hasLogDir) {
+        $directory = Resolve-SsmcLogDirectory -Value $LogDir -Label '-LogDir'
+    }
+    if ($explicit) { $enabled = $true }
+    if ($NoLog) { $enabled = $false }
+    return [pscustomobject]@{
+        Enabled         = [bool]$enabled
+        Directory       = $directory
+        FileNamePattern = $Setting.FileNamePattern
+        Explicit        = [bool]$explicit
+    }
 }
 #endregion
 
