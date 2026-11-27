@@ -588,6 +588,56 @@ function New-SsmcLogFile {
     }
     throw (New-SsmcException -Message "ログファイルの連番が上限 ($maxSequence) を超えました。出力先を整理してください: $fullDirectory" -ExitCode 3)
 }
+
+# ログのファイル名やメニューに出す名前。Name タグがなければインスタンス ID
+function Get-SsmcLogInstanceName {
+    param([Parameter(Mandatory)]$Instance)
+    if (-not [string]::IsNullOrEmpty($Instance.Name)) { return [string]$Instance.Name }
+    return [string]$Instance.InstanceId
+}
+
+# メニューの切り替え行に出す文字列。Instance は強調行のサーバー（まだなければ $null）
+function Get-SsmcLogToggleText {
+    param(
+        [Parameter(Mandatory)]$LogOption,
+        [string]$EnvKey,
+        $Instance,
+        [bool]$Enabled
+    )
+    if (-not $Enabled) { return 'ログ: OFF' }
+    if ($null -eq $Instance) { return 'ログ: ON → (接続先を選択)' }
+    $fileName = Get-SsmcLogFileName -Pattern $LogOption.FileNamePattern -Time (Get-Date) -EnvKey $EnvKey `
+        -Name (Get-SsmcLogInstanceName -Instance $Instance) -InstanceId $Instance.InstanceId
+    return "ログ: ON → $(Join-Path $LogOption.Directory $fileName)"
+}
+
+# Show-SsmcMenu -Toggle に渡す、ログの ON/OFF を切り替える部品
+function New-SsmcLogToggle {
+    param(
+        [Parameter(Mandatory)]$LogOption,
+        [string]$EnvKey,
+        [bool]$Enabled
+    )
+    $describe = {
+        param($Value, $On)
+        Get-SsmcLogToggleText -LogOption $LogOption -EnvKey $EnvKey -Instance $Value -Enabled ([bool]$On)
+    }.GetNewClosure()
+    $validate = {
+        # 使えるなら $null、使えないなら理由を返す（例外は投げない）
+        try {
+            Initialize-SsmcRecorder
+            return $null
+        } catch {
+            return $_.Exception.Message
+        }
+    }
+    return [pscustomobject]@{
+        Enabled  = $Enabled
+        Describe = $describe
+        Validate = $validate
+        Message  = ''
+    }
+}
 #endregion
 
 #region CredCache
@@ -956,13 +1006,32 @@ function Test-SsmcLocalPortAvailable {
     }
 }
 
+# ログの見出しや末尾の行を、BOM なし UTF-8 / CRLF でストリームへ書く
+function Write-SsmcLogLine {
+    param(
+        [Parameter(Mandatory)][System.IO.Stream]$Stream,
+        [Parameter(Mandatory)][string]$Text
+    )
+    $bytes = (New-Object System.Text.UTF8Encoding -ArgumentList $false).GetBytes($Text + "`r`n")
+    $Stream.Write($bytes, 0, $bytes.Length)
+    $Stream.Flush()
+}
+
+function Format-SsmcLogTime {
+    param([Parameter(Mandatory)][datetime]$Time)
+    return $Time.ToString('yyyy-MM-dd HH:mm:ss', [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Start-SsmcSession {
     param(
         [Parameter(Mandatory)]$Instance,
         [Parameter(Mandatory)][string]$Region,
-        [Parameter(Mandatory)]$Request
+        [Parameter(Mandatory)]$Request,
+        $Log = $null
     )
     $name = Get-SsmcInstanceDisplayName $Instance
+    $sessionArguments = Get-SsmcSessionArgument -InstanceId $Instance.InstanceId -Region $Region -Request $Request
+    $logFile = $null
     if ($Request.Type -eq 'portForward') {
         $destination = "${name}:$($Request.RemotePort)"
         if ($Request.RemoteHost) { $destination = "$($Request.RemoteHost):$($Request.RemotePort)" }
@@ -973,10 +1042,47 @@ function Start-SsmcSession {
         # Ctrl+C は cmd にも届くため、ssmc.bat 経由では cmd の確認が表示される（.bat 側では抑止できない）
         Write-Host '  ssmc.bat から起動した場合、Ctrl+C の後に「バッチ ジョブを終了しますか (Y/N)?」(Terminate batch job) と表示されたら Y を押してください。'
     } else {
+        if ($null -ne $Log) {
+            # 開始時刻は 1 回だけ決め、ファイル名と見出しで同じ値を使う
+            $startTime = Get-Date
+            $logName = Get-SsmcLogInstanceName -Instance $Instance
+            $logFileName = Get-SsmcLogFileName -Pattern $Log.FileNamePattern -Time $startTime -EnvKey $Request.EnvKey -Name $logName -InstanceId $Instance.InstanceId
+            $logFile = New-SsmcLogFile -Directory $Log.Directory -FileName $logFileName
+            try {
+                Write-SsmcLogLine -Stream $logFile.Stream -Text '# ssmc セッションログ'
+                Write-SsmcLogLine -Stream $logFile.Stream -Text "# 開始: $(Format-SsmcLogTime $startTime)  環境: $($Request.EnvKey)  サーバー: $logName ($($Instance.InstanceId))"
+            } catch {
+                $logFile.Stream.Dispose()
+                throw (New-SsmcException -Message "ログファイルに書き込めません: $($logFile.Path) ($($_.Exception.Message))" -ExitCode 3)
+            }
+        }
         Write-Host ''
         Write-Host ">> $name ($($Instance.InstanceId)) に接続します..." -ForegroundColor Green
+        if ($null -ne $logFile) { Write-Host "   ログ: $($logFile.Path)" }
     }
-    $exitCode = Invoke-AwsInteractive -Arguments (Get-SsmcSessionArgument -InstanceId $Instance.InstanceId -Region $Region -Request $Request)
+    if ($null -eq $logFile) {
+        $exitCode = Invoke-AwsInteractive -Arguments $sessionArguments
+        $logWriteFailed = $false
+    } else {
+        $result = $null
+        try {
+            $result = Invoke-SsmcRecordedSession -Arguments $sessionArguments -LogStream $logFile.Stream
+        } catch {
+            throw (New-SsmcException -Message "セッションの記録に失敗しました: $($_.Exception.Message)" -ExitCode 3)
+        } finally {
+            # 終了時刻の行は、書き込める状態のときだけ書く（書けなくても本来のエラーを隠さない）
+            try {
+                if ($logFile.Stream.CanWrite) { Write-SsmcLogLine -Stream $logFile.Stream -Text "# 終了: $(Format-SsmcLogTime (Get-Date))" }
+            } catch { }
+            $logFile.Stream.Dispose()
+        }
+        $exitCode = $result.ExitCode
+        $logWriteFailed = $result.LogWriteFailed
+        Write-Host "ログを保存しました: $($logFile.Path)"
+        if ($logWriteFailed) {
+            Write-Host 'ログへの書き込みに失敗したため、記録が完全ではない可能性があります。' -ForegroundColor Yellow
+        }
+    }
     if ($exitCode -ne 0) {
         throw (New-SsmcException -Message "セッションの開始に失敗しました（終了コード: $exitCode）。" -ExitCode 3)
     }
@@ -1069,6 +1175,7 @@ function Get-SsmcHelpText {
     $lines = [System.Collections.Generic.List[string]]::new()
     $lines.Add('使い方: ssmc [プリセット名] [-Env <環境>] [-Target <Name|InstanceId>]')
     $lines.Add('            [-LocalPort <n> -RemotePort <n> [-RemoteHost <host>]]')
+    $lines.Add('            [-Log] [-LogDir <フォルダ>] [-NoLog]')
     $lines.Add('            [-NoCache] [-ClearCache] [-Verbose] [-Help]')
     $lines.Add('')
     $lines.Add('例:')
@@ -1079,6 +1186,8 @@ function Get-SsmcHelpText {
     $lines.Add('                                踏み台を選んでポートフォワードを開始')
     $lines.Add('  ssmc -NoCache                 キャッシュを使わず MFA から取り直す')
     $lines.Add('  ssmc -ClearCache              キャッシュを削除')
+    $lines.Add('  ssmc -Log                     今回の接続を記録する（シェル接続のみ）')
+    $lines.Add('  ssmc -LogDir D:\logs          出力先を指定して記録する')
     $lines.Add('')
     $lines.Add('詳細: Get-Help <ssmc.ps1 のパス> -Detailed')
     if ($null -ne $Config) {

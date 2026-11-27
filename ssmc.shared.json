@@ -2,7 +2,12 @@
   "version": 1,
   "defaults": {
     "region": "ap-northeast-1",
-    "credentialTtlMinutes": 60
+    "credentialTtlMinutes": 60,
+    "log": {
+      "enabled": false,
+      "directory": "%USERPROFILE%\\Documents\\ssmc-logs",
+      "fileNamePattern": "{date}_{time}_{env}_{name}.log"
+    }
   },
   "environments": {
     "dev":  { "displayName": "開発", "roleArn": "arn:aws:iam::111111111111:role/Operator" },

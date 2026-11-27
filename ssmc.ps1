@@ -21,6 +21,12 @@
     キャッシュ済みの認証情報を使わず、MFA から取り直します。
 .PARAMETER ClearCache
     キャッシュ済みの認証情報をすべて削除して終了します。
+.PARAMETER Log
+    今回の接続を記録します（シェル接続のみ）。画面に出た内容を、ログファイルへ保存します。
+.PARAMETER LogDir
+    ログの出力先フォルダ（絶対パス）。指定すると、記録も有効になります。
+.PARAMETER NoLog
+    設定で自動記録が有効でも、今回は記録しません。-Log / -LogDir とは同時に指定できません。
 .PARAMETER Help
     使い方と、定義済みの環境・プリセット一覧を表示します。
 .EXAMPLE
@@ -35,6 +41,9 @@
 .EXAMPLE
     ssmc -Env prod -LocalPort 15432 -RemotePort 5432 -RemoteHost mydb.example.internal
     踏み台を選び、localhost:15432 から mydb.example.internal:5432 へのポートフォワードを開始します。
+.EXAMPLE
+    ssmc -Env prod -Target web01 -Log
+    本番環境の web01 に接続し、画面の内容をログファイルへ記録します。
 #>
 # NOTE: Windows PowerShell 5.1 の文字化け防止のため、このファイルは UTF-8 (BOM 付き) で保存すること。
 [CmdletBinding()]
@@ -47,6 +56,9 @@ param(
     [string]$RemoteHost,
     [switch]$NoCache,
     [switch]$ClearCache,
+    [switch]$Log,
+    [string]$LogDir,
+    [switch]$NoLog,
     [switch]$Help
 )
 
@@ -91,6 +103,19 @@ try {
     # 引数の誤りは、プロファイル名や MFA の入力を求める前に知らせる
     $request = Resolve-SsmcRequest -Config $config -Preset $Preset -Environment $Environment -Target $Target `
         -LocalPort $LocalPort -RemotePort $RemotePort -RemoteHost $RemoteHost
+
+    # ログ記録の指定の誤りや、記録を使えない環境も、MFA の入力より前に知らせる
+    $logOption = Resolve-SsmcLogOption -Setting $config.Log -Log:$Log -LogDir $LogDir -NoLog:$NoLog
+    $isShell = ($request.Type -ne 'portForward')
+    if (-not $isShell) {
+        if ($logOption.Explicit) { Write-Host 'ポートフォワードは記録の対象外です。' -ForegroundColor Yellow }
+        $logOption.Enabled = $false
+    } elseif ($logOption.Enabled) {
+        Initialize-SsmcRecorder
+    }
+    if ($isShell) {
+        Write-SsmcVerbose "ログ: 有効=$($logOption.Enabled) 出力先=$($logOption.Directory) ファイル名=$($logOption.FileNamePattern)"
+    }
     if ($request.Type -eq 'portForward' -and -not (Test-SsmcLocalPortAvailable -Port $request.LocalPort)) {
         throw (New-SsmcException -Message "ローカルポート $($request.LocalPort) は使用中です。別のポートを指定してください。" -ExitCode 3)
     }
@@ -124,18 +149,27 @@ try {
             throw (New-SsmcException -Message "接続先 '$($request.TargetName)$($request.TargetInstanceId)' に該当する稼働中のインスタンスがありません。" -ExitCode 3)
         }
 
+        $logEnabled = $logOption.Enabled
         if ($candidates.Count -eq 1 -and ($request.TargetName -or $request.TargetInstanceId)) {
             # 接続先を明示的に指定しているので、1 件に決まれば確認せずに接続する
             $selected = $candidates[0]
         } else {
-            $selected = Show-SsmcMenu -Title "[$($selectedEnvironment.DisplayName)] 接続先を選択" -Items @(ConvertTo-SsmcInstanceMenuItem -Instances $candidates)
+            # ログの切り替えはシェル接続のときだけ付ける
+            $logToggle = $null
+            if ($isShell) {
+                $logToggle = New-SsmcLogToggle -LogOption $logOption -EnvKey $request.EnvKey -Enabled $logOption.Enabled
+            }
+            $selected = Show-SsmcMenu -Title "[$($selectedEnvironment.DisplayName)] 接続先を選択" -Items @(ConvertTo-SsmcInstanceMenuItem -Instances $candidates) -Toggle $logToggle
             if ($null -eq $selected) { return }
+            if ($null -ne $logToggle) { $logEnabled = $logToggle.Enabled }
         }
 
         if ($null -ne $selected.PingStatus -and $selected.PingStatus -ne 'Online') {
             if (-not (Read-SsmcConfirmation -Message "SSM の状態が $($selected.PingStatus) です。接続できない可能性があります。続行しますか？")) { return }
         }
-        Start-SsmcSession -Instance $selected -Region $selectedEnvironment.Region -Request $request
+        $sessionParameters = @{ Instance = $selected; Region = $selectedEnvironment.Region; Request = $request }
+        if ($isShell -and $logEnabled) { $sessionParameters['Log'] = $logOption }
+        Start-SsmcSession @sessionParameters
     }
     exit 0
 } catch {

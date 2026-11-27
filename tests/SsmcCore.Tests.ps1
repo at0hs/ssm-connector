@@ -1091,6 +1091,196 @@ Describe 'Session: Start-SsmcSession' {
     }
 }
 
+Describe 'Session: Start-SsmcSession（ログ記録）' {
+    BeforeAll {
+        $script:instance = [pscustomobject]@{ Name = 'web01'; InstanceId = 'i-0000000000000000a'; PrivateIp = '10.0.1.10'; PingStatus = 'Online' }
+        $script:shellRequest = [pscustomobject]@{ EnvKey = 'prod'; TargetName = $null; TargetInstanceId = $null; Type = 'shell'; RemoteHost = $null; RemotePort = $null; LocalPort = $null }
+        $script:forwardRequest = [pscustomobject]@{ EnvKey = 'prod'; TargetName = $null; TargetInstanceId = $null; Type = 'portForward'; RemoteHost = $null; RemotePort = 5432; LocalPort = 15432 }
+        $script:utf8 = New-Object System.Text.UTF8Encoding($false)
+        function New-TestLogOption {
+            param([string]$Directory)
+            [pscustomobject]@{ Enabled = $true; Directory = $Directory; FileNamePattern = '{date}_{time}_{env}_{name}.log'; Explicit = $true }
+        }
+    }
+    BeforeEach {
+        Mock -ModuleName SsmcCore Write-Host { }
+        Mock -ModuleName SsmcCore Get-SsmcAwsPath { 'C:\aws\aws.exe' }
+        Mock -ModuleName SsmcCore Invoke-AwsInteractive { 0 }
+        Mock -ModuleName SsmcCore Invoke-SsmcRecordedSession { [pscustomobject]@{ ExitCode = 0; LogWriteFailed = $false } }
+        $script:logDir = Join-Path $TestDrive ('logs-' + [guid]::NewGuid().ToString('N'))
+        $script:log = New-TestLogOption -Directory $script:logDir
+    }
+    It '-Log なしなら、今までどおり Invoke-AwsInteractive を使い、記録用の処理は呼ばない' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest
+        Should -Invoke -ModuleName SsmcCore Invoke-AwsInteractive -Times 1 -Exactly
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecordedSession -Times 0 -Exactly
+        Test-Path -LiteralPath $script:logDir | Should -BeFalse
+    }
+    It '-Log ありのシェル接続は、記録用の処理にセッションの引数を渡し、Invoke-AwsInteractive は呼ばない' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        Should -Invoke -ModuleName SsmcCore Invoke-AwsInteractive -Times 0 -Exactly
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecordedSession -Times 1 -Exactly -ParameterFilter {
+            $Arguments[1] -eq 'start-session' -and $Arguments[3] -eq 'i-0000000000000000a' -and $LogStream -is [System.IO.FileStream]
+        }
+    }
+    It 'ログファイルは BOM なし UTF-8 / CRLF で、見出しと末尾の行が書かれる' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        $files = @(Get-ChildItem -LiteralPath $script:logDir)
+        $files.Count | Should -Be 1
+        $files[0].Name | Should -Match '^\d{8}_\d{6}_prod_web01\.log$'
+        $bytes = [System.IO.File]::ReadAllBytes($files[0].FullName)
+        $bytes.Length | Should -BeGreaterThan 3
+        ($bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF) | Should -BeFalse
+        $text = $script:utf8.GetString($bytes)
+        # CRLF だけで、単独の LF はない
+        ($text -replace "`r`n", '') | Should -Not -Match "`n"
+        $lines = $text -split "`r`n"
+        $lines[0] | Should -BeExactly '# ssmc セッションログ'
+        $lines[1] | Should -Match '^# 開始: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}  環境: prod  サーバー: web01 \(i-0000000000000000a\)$'
+        $lines[2] | Should -Match '^# 終了: \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$'
+        $lines[3] | Should -BeExactly ''
+        $lines.Count | Should -Be 4
+    }
+    It '接続メッセージとあとに、ログのパスを表示する' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        $script:savedPath = (Get-ChildItem -LiteralPath $script:logDir)[0].FullName
+        Should -Invoke -ModuleName SsmcCore Write-Host -ParameterFilter { $Object -eq "   ログ: $($script:savedPath)" }
+        Should -Invoke -ModuleName SsmcCore Write-Host -ParameterFilter { $Object -eq "ログを保存しました: $($script:savedPath)" }
+    }
+    It 'Name が $null のインスタンスは、ファイル名と見出しにインスタンス ID を使う' {
+        $noName = [pscustomobject]@{ Name = $null; InstanceId = 'i-0000000000000000b'; PrivateIp = '10.0.1.11'; PingStatus = 'Online' }
+        Start-SsmcSession -Instance $noName -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        $file = @(Get-ChildItem -LiteralPath $script:logDir)[0]
+        $file.Name | Should -Match '^\d{8}_\d{6}_prod_i-0000000000000000b\.log$'
+        $script:utf8.GetString([System.IO.File]::ReadAllBytes($file.FullName)) | Should -Match 'サーバー: i-0000000000000000b \(i-0000000000000000b\)'
+    }
+    It 'Name が空文字のインスタンスも、インスタンス ID を使う' {
+        $empty = [pscustomobject]@{ Name = ''; InstanceId = 'i-0000000000000000c'; PrivateIp = '10.0.1.12'; PingStatus = 'Online' }
+        Start-SsmcSession -Instance $empty -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        @(Get-ChildItem -LiteralPath $script:logDir)[0].Name | Should -Match '_prod_i-0000000000000000c\.log$'
+    }
+    It 'ポートフォワードでは -Log を無視し、ファイルも作らない' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:forwardRequest -Log $script:log
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecordedSession -Times 0 -Exactly
+        Should -Invoke -ModuleName SsmcCore Invoke-AwsInteractive -Times 1 -Exactly
+        Test-Path -LiteralPath $script:logDir | Should -BeFalse
+    }
+    It '同名のファイルがあれば連番のファイルを作り、既存のファイルは変えない' {
+        # 開始時刻はこの呼び出しの中で決まるため、取り得る名前を先に置いておく
+        New-Item -ItemType Directory -Path $script:logDir | Out-Null
+        $existing = @{}
+        $now = Get-Date
+        foreach ($offset in 0..2) {
+            $name = Get-SsmcLogFileName -Pattern $script:log.FileNamePattern -Time $now.AddSeconds($offset) -EnvKey 'prod' -Name 'web01' -InstanceId 'i-0000000000000000a'
+            $path = Join-Path $script:logDir $name
+            [System.IO.File]::WriteAllBytes($path, [byte[]](1, 2, 3))
+            $existing[$path] = $true
+        }
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        $files = @(Get-ChildItem -LiteralPath $script:logDir)
+        $files.Count | Should -Be 4
+        $created = @($files | Where-Object { -not $existing.ContainsKey($_.FullName) })
+        $created.Count | Should -Be 1
+        $created[0].Name | Should -Match '_prod_web01(_2)?\.log$'
+        foreach ($path in $existing.Keys) {
+            [System.IO.File]::ReadAllBytes($path).Length | Should -Be 3
+        }
+    }
+    It 'ExitCode が 0 でなければ終了コード 3 で失敗するが、末尾の行は書かれ、ストリームは閉じられる' {
+        Mock -ModuleName SsmcCore Invoke-SsmcRecordedSession { [pscustomobject]@{ ExitCode = 1; LogWriteFailed = $false } }
+        $err = { Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 3
+        $err.Exception.Message | Should -BeLike '*終了コード: 1*'
+        $file = @(Get-ChildItem -LiteralPath $script:logDir)[0]
+        $script:utf8.GetString([System.IO.File]::ReadAllBytes($file.FullName)) | Should -Match "# 終了: "
+        # 開き直して書き込める (= 閉じられている)
+        $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $stream.Dispose()
+    }
+    It 'LogWriteFailed なら警告を表示し、例外は出さない' {
+        Mock -ModuleName SsmcCore Invoke-SsmcRecordedSession { [pscustomobject]@{ ExitCode = 0; LogWriteFailed = $true } }
+        { Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log } | Should -Not -Throw
+        Should -Invoke -ModuleName SsmcCore Write-Host -Times 1 -Exactly -ParameterFilter { $Object -like '*完全ではない*' -and $ForegroundColor -eq 'Yellow' }
+    }
+    It 'LogWriteFailed でなければ警告は出さない' {
+        Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log
+        Should -Invoke -ModuleName SsmcCore Write-Host -Times 0 -Exactly -ParameterFilter { $Object -like '*完全ではない*' }
+    }
+    It '記録用の処理が例外を投げたら終了コード 3 で失敗し、末尾の行を試み、ストリームを閉じる' {
+        Mock -ModuleName SsmcCore Invoke-SsmcRecordedSession { throw 'CreateProcess に失敗しました' }
+        $err = { Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $script:log } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 3
+        $err.Exception.Message | Should -BeLike '*CreateProcess に失敗しました*'
+        $file = @(Get-ChildItem -LiteralPath $script:logDir)[0]
+        $script:utf8.GetString([System.IO.File]::ReadAllBytes($file.FullName)) | Should -Match "# 終了: "
+        $stream = [System.IO.File]::Open($file.FullName, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        $stream.Dispose()
+    }
+    It 'ログファイルを開けなければ終了コード 3 で失敗し、記録用の処理は呼ばない' {
+        New-Item -ItemType Directory -Path $TestDrive -Force | Out-Null
+        $blocker = Join-Path $TestDrive ('blocker-' + [guid]::NewGuid().ToString('N'))
+        Set-Content -LiteralPath $blocker -Value 'x'
+        $bad = New-TestLogOption -Directory (Join-Path $blocker 'sub')
+        $err = { Start-SsmcSession -Instance $script:instance -Region 'ap-northeast-1' -Request $script:shellRequest -Log $bad } | Should -Throw -PassThru
+        $err.Exception.Data['SsmcExitCode'] | Should -Be 3
+        Should -Invoke -ModuleName SsmcCore Invoke-SsmcRecordedSession -Times 0 -Exactly
+        Should -Invoke -ModuleName SsmcCore Invoke-AwsInteractive -Times 0 -Exactly
+    }
+}
+
+Describe 'Log: Get-SsmcLogInstanceName / Get-SsmcLogToggleText / New-SsmcLogToggle' {
+    BeforeAll {
+        $script:option = [pscustomobject]@{ Enabled = $true; Directory = 'C:\logs'; FileNamePattern = '{date}_{time}_{env}_{name}.log'; Explicit = $false }
+        $script:web = [pscustomobject]@{ Name = 'web01'; InstanceId = 'i-0abc' }
+        $script:noName = [pscustomobject]@{ Name = $null; InstanceId = 'i-0def' }
+    }
+    It 'Name があれば Name、なければ（$null でも空でも）InstanceId を返す' {
+        Get-SsmcLogInstanceName -Instance $script:web | Should -Be 'web01'
+        Get-SsmcLogInstanceName -Instance $script:noName | Should -Be 'i-0def'
+        Get-SsmcLogInstanceName -Instance ([pscustomobject]@{ Name = ''; InstanceId = 'i-0ghi' }) | Should -Be 'i-0ghi'
+    }
+    It 'OFF なら「ログ: OFF」' {
+        Get-SsmcLogToggleText -LogOption $script:option -EnvKey 'prod' -Instance $script:web -Enabled $false | Should -Be 'ログ: OFF'
+    }
+    It 'ON で接続先がまだなければ「(接続先を選択)」' {
+        Get-SsmcLogToggleText -LogOption $script:option -EnvKey 'prod' -Instance $null -Enabled $true | Should -Be 'ログ: ON → (接続先を選択)'
+    }
+    It 'ON なら、強調行のサーバーで解決したパスを示す' {
+        $text = Get-SsmcLogToggleText -LogOption $script:option -EnvKey 'prod' -Instance $script:web -Enabled $true
+        $text | Should -Match '^ログ: ON → C:\\logs\\\d{8}_\d{6}_prod_web01\.log$'
+        $text = Get-SsmcLogToggleText -LogOption $script:option -EnvKey 'prod' -Instance $script:noName -Enabled $true
+        $text | Should -Match '_prod_i-0def\.log$'
+    }
+    It 'New-SsmcLogToggle は Enabled / Describe / Validate / Message を持つ' {
+        $toggle = New-SsmcLogToggle -LogOption $script:option -EnvKey 'prod' -Enabled $true
+        $toggle.Enabled | Should -BeTrue
+        $toggle.Message | Should -Be ''
+        & $toggle.Describe $script:web $true | Should -Match '^ログ: ON → C:\\logs\\.*_prod_web01\.log$'
+        & $toggle.Describe $null $true | Should -Be 'ログ: ON → (接続先を選択)'
+        & $toggle.Describe $script:web $false | Should -Be 'ログ: OFF'
+    }
+    It 'Validate は、記録を使えれば $null、使えなければ理由の文字列を返し、例外は投げない' {
+        $toggle = New-SsmcLogToggle -LogOption $script:option -EnvKey 'prod' -Enabled $false
+        Mock -ModuleName SsmcCore Initialize-SsmcRecorder { }
+        & $toggle.Validate | Should -BeNullOrEmpty
+        Mock -ModuleName SsmcCore Initialize-SsmcRecorder { throw '記録を使えません' }
+        { & $toggle.Validate } | Should -Not -Throw
+        & $toggle.Validate | Should -Be '記録を使えません'
+    }
+}
+
+Describe 'Config: ssmc.shared.json のサンプル' {
+    It 'log が定義され、既定では無効である' {
+        $path = Join-Path $PSScriptRoot '..\ssmc.shared.json'
+        $config = Get-SsmcConfig -SharedConfigPath $path -UserConfigPath (Join-Path $TestDrive 'no-such-user.json')
+        $config.Log.Enabled | Should -BeFalse
+        $config.Log.Directory | Should -Be (Join-Path $env:USERPROFILE 'Documents\ssmc-logs')
+        $config.Log.FileNamePattern | Should -Be '{date}_{time}_{env}_{name}.log'
+        $json = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
+        $json.defaults.log.enabled | Should -BeFalse
+    }
+}
+
 Describe 'Session: Initialize-SsmcRecorder' {
     BeforeEach {
         Mock -ModuleName SsmcCore Import-SsmcRecorderType { }
@@ -1180,6 +1370,12 @@ Describe 'Help: Get-SsmcHelpText' {
         $text = Get-SsmcHelpText -Config $null
         $text | Should -Match '使い方: ssmc'
         $text | Should -Not -Match '環境:'
+    }
+    It 'ログ記録の引数と例を含める' {
+        $text = Get-SsmcHelpText -Config $null
+        $text | Should -Match '\[-Log\] \[-LogDir <フォルダ>\] \[-NoLog\]'
+        $text | Should -Match 'ssmc -Log\s'
+        $text | Should -Match 'ssmc -LogDir D:\\logs'
     }
     It '環境とプリセットの一覧を含める' {
         $shared = [ordered]@{
