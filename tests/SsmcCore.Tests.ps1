@@ -360,6 +360,171 @@ Describe 'Log: Resolve-SsmcLogOption' {
     }
 }
 
+Describe 'Log: Get-SsmcLogFileName' {
+    BeforeAll {
+        $script:Time = [datetime]::new(2026, 11, 27, 9, 5, 7)
+    }
+    It '5 種類の変数を展開する' {
+        $name = Get-SsmcLogFileName -Pattern '{date}_{time}_{env}_{name}_{id}.log' -Time $script:Time -EnvKey 'prod' -Name 'web01' -InstanceId 'i-0abc'
+        $name | Should -Be '20261127_090507_prod_web01_i-0abc.log'
+    }
+    It '拡張子は書いたとおりで、自動では付けない' {
+        Get-SsmcLogFileName -Pattern '{env}' -Time $script:Time -EnvKey 'prod' | Should -Be 'prod'
+        Get-SsmcLogFileName -Pattern '{env}.txt' -Time $script:Time -EnvKey 'prod' | Should -Be 'prod.txt'
+    }
+    It '同じ変数が複数回あっても展開する' {
+        Get-SsmcLogFileName -Pattern '{env}-{env}.log' -Time $script:Time -EnvKey 'dev' | Should -Be 'dev-dev.log'
+    }
+    It '値に含まれるファイル名に使えない文字を _ に置き換える' {
+        Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name 'a/b:c' | Should -Be 'a_b_c.log'
+        Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name 'a\b*c?d"e<f>g|h' | Should -Be 'a_b_c_d_e_f_g_h.log'
+        Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name ("a`tb`r`nc" + [char]0 + 'd') | Should -Be 'a_b__c_d.log'
+    }
+    It 'パターン自体の文字は置き換えない' {
+        Get-SsmcLogFileName -Pattern '{env}:x.log' -Time $script:Time -EnvKey 'p' | Should -Be 'p:x.log'
+    }
+    It '日本語と空白はそのまま残す' {
+        Get-SsmcLogFileName -Pattern '{name}.log' -Time $script:Time -Name '本番 web01' | Should -Be '本番 web01.log'
+    }
+    It '空の値は空のまま展開する' {
+        Get-SsmcLogFileName -Pattern '{env}_{name}.log' -Time $script:Time -EnvKey 'prod' -Name '' | Should -Be 'prod_.log'
+    }
+    It 'カルチャに依存しない (日時の区切りやカレンダー)' {
+        $original = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        try {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('th-TH')
+            Get-SsmcLogFileName -Pattern '{date}_{time}' -Time $script:Time | Should -Be '20261127_090507'
+        } finally {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = $original
+        }
+    }
+}
+
+Describe 'Log: New-SsmcLogFile' {
+    BeforeAll {
+        function Get-ExitCodeOf {
+            param([scriptblock]$Script)
+            try { & $Script } catch { return $_.Exception.Data['SsmcExitCode'] }
+            return $null
+        }
+        function Get-ErrorMessageOf {
+            param([scriptblock]$Script)
+            try { & $Script } catch { return $_.Exception.Message }
+            return $null
+        }
+    }
+    BeforeEach {
+        $script:Opened = @()
+        $script:Dir = Join-Path $TestDrive ('log-' + [guid]::NewGuid().ToString('N'))
+    }
+    AfterEach {
+        foreach ($file in $script:Opened) { $file.Stream.Dispose() }
+    }
+    It '新規に作成して書き込める' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        $file = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $file
+        $file.Path | Should -Be (Join-Path $script:Dir 'x.log')
+        $bytes = [System.Text.Encoding]::ASCII.GetBytes('hello')
+        $file.Stream.Write($bytes, 0, $bytes.Length)
+        $file.Stream.Flush()
+        # 開いている間も別のプロセスから読める (FileShare.Read)
+        $reader = [System.IO.File]::Open($file.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try { $reader.Length | Should -Be 5 } finally { $reader.Dispose() }
+    }
+    It '出力先のフォルダがなければ作る' {
+        $nested = Join-Path $script:Dir 'a\b'
+        $file = New-SsmcLogFile -Directory $nested -FileName 'x.log'
+        $script:Opened += $file
+        Test-Path -LiteralPath (Join-Path $nested 'x.log') | Should -BeTrue
+    }
+    It 'スラッシュ区切りの出力先は正規化したパスを返す' {
+        $slashed = $script:Dir.Replace('\', '/')
+        $file = New-SsmcLogFile -Directory $slashed -FileName 'x.log'
+        $script:Opened += $file
+        $file.Path | Should -Be (Join-Path $script:Dir 'x.log')
+    }
+    It '同名があれば拡張子の前に _2、_3 を付ける' {
+        $first = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $first
+        $second = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $second
+        $third = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $third
+        Split-Path -Leaf $first.Path | Should -Be 'x.log'
+        Split-Path -Leaf $second.Path | Should -Be 'x_2.log'
+        Split-Path -Leaf $third.Path | Should -Be 'x_3.log'
+    }
+    It '拡張子がないファイル名にも連番を付けられる' {
+        $first = New-SsmcLogFile -Directory $script:Dir -FileName 'x'
+        $script:Opened += $first
+        $second = New-SsmcLogFile -Directory $script:Dir -FileName 'x'
+        $script:Opened += $second
+        Split-Path -Leaf $second.Path | Should -Be 'x_2'
+    }
+    It '既存のファイルの内容は変わらない' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        $existing = Join-Path $script:Dir 'x.log'
+        $original = [byte[]](0, 1, 2, 250, 251, 65, 66)
+        [System.IO.File]::WriteAllBytes($existing, $original)
+        $file = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $file
+        $file.Stream.WriteByte(90)
+        $file.Stream.Flush()
+        Split-Path -Leaf $file.Path | Should -Be 'x_2.log'
+        $after = [System.IO.File]::ReadAllBytes($existing)
+        ($after -join ',') | Should -Be ($original -join ',')
+    }
+    It '連番が上限 (1000) を超えたら終了コード 3 で、出力先を含むメッセージにする' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $script:Dir 'x.log'), [byte[]]@())
+        foreach ($n in 2..1000) {
+            [System.IO.File]::WriteAllBytes((Join-Path $script:Dir "x_$n.log"), [byte[]]@())
+        }
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'x.log' } | Should -Be 3
+        Get-ErrorMessageOf { New-SsmcLogFile -Directory $script:Dir -FileName 'x.log' } | Should -BeLike "*$($script:Dir)*"
+        (Get-ChildItem -LiteralPath $script:Dir).Count | Should -Be 1000
+    }
+    It '連番が 1000 番ならまだ作れる' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        [System.IO.File]::WriteAllBytes((Join-Path $script:Dir 'x.log'), [byte[]]@())
+        foreach ($n in 2..999) {
+            [System.IO.File]::WriteAllBytes((Join-Path $script:Dir "x_$n.log"), [byte[]]@())
+        }
+        $file = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $file
+        Split-Path -Leaf $file.Path | Should -Be 'x_1000.log'
+    }
+    It '出力先と同名のファイルがあってフォルダを作れなければ終了コード 3 で、出力先を含むメッセージにする' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        $blocker = Join-Path $script:Dir 'blocker'
+        [System.IO.File]::WriteAllBytes($blocker, [byte[]]@())
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $blocker -FileName 'x.log' } | Should -Be 3
+        Get-ErrorMessageOf { New-SsmcLogFile -Directory $blocker -FileName 'x.log' } | Should -BeLike "*$blocker*"
+        # 親がファイルのパスも同様
+        $child = Join-Path $blocker 'sub'
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $child -FileName 'x.log' } | Should -Be 3
+    }
+    It '予約名 (CON) のファイル名は終了コード 3 で、出力先を含むメッセージにする' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'CON' } | Should -Be 3
+        Get-ErrorMessageOf { New-SsmcLogFile -Directory $script:Dir -FileName 'CON' } | Should -BeLike "*$($script:Dir)*"
+    }
+    It '使えない文字を含むファイル名は終了コード 3' {
+        New-Item -ItemType Directory -Path $script:Dir | Out-Null
+        Get-ExitCodeOf { New-SsmcLogFile -Directory $script:Dir -FileName 'a*b.log' } | Should -Be 3
+    }
+    It '開いている間は同じ名前を作れず、別名になる (排他的に開く)' {
+        $first = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $first
+        $second = New-SsmcLogFile -Directory $script:Dir -FileName 'x.log'
+        $script:Opened += $second
+        $second.Path | Should -Not -Be $first.Path
+        # 書き込み用に開いているファイルは、別の書き込みでは開けない
+        { [System.IO.File]::Open($first.Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read) } | Should -Throw
+    }
+}
+
 Describe 'Config: Merge-SsmcConfig の log' {
     BeforeAll {
         function New-LogTestShared {

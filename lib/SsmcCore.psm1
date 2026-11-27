@@ -509,6 +509,75 @@ function Resolve-SsmcLogOption {
         Explicit        = [bool]$explicit
     }
 }
+
+function Get-SsmcLogFileName {
+    param(
+        [Parameter(Mandatory)][string]$Pattern,
+        [Parameter(Mandatory)][datetime]$Time,
+        [string]$EnvKey,
+        [string]$Name,
+        [string]$InstanceId
+    )
+    Assert-SsmcLogPattern -Pattern $Pattern
+    $culture = [System.Globalization.CultureInfo]::InvariantCulture
+    # 変数の値だけを置換する (パターン自体はそのまま)。\ / : * ? " < > | と制御文字 (0x00-0x1F) が対象
+    $sanitize = { param([string]$Value) [regex]::Replace($Value, '[\\/:*?"<>|\x00-\x1F]', '_') }
+    $result = $Pattern
+    $result = $result.Replace('{date}', $Time.ToString('yyyyMMdd', $culture))
+    $result = $result.Replace('{time}', $Time.ToString('HHmmss', $culture))
+    $result = $result.Replace('{env}', (& $sanitize $EnvKey))
+    $result = $result.Replace('{name}', (& $sanitize $Name))
+    $result = $result.Replace('{id}', (& $sanitize $InstanceId))
+    return $result
+}
+
+function New-SsmcLogFile {
+    param(
+        [Parameter(Mandatory)][string]$Directory,
+        [Parameter(Mandatory)][string]$FileName
+    )
+    $maxSequence = 1000
+    $fullDirectory = $Directory
+    try {
+        $fullDirectory = [System.IO.Path]::GetFullPath($Directory)
+        if (-not [System.IO.Directory]::Exists($fullDirectory)) {
+            [void][System.IO.Directory]::CreateDirectory($fullDirectory)
+        }
+    } catch {
+        throw (New-SsmcException -Message "ログの出力先を用意できません: $fullDirectory ($($_.Exception.Message))" -ExitCode 3)
+    }
+    # Windows の予約名 (CON, NUL, COM1 など。拡張子が付いても同じ) は、環境によっては開けてしまうので先に弾く
+    if ($FileName -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)') {
+        throw (New-SsmcException -Message "ログファイル名に予約名は使えません: $FileName (出力先: $fullDirectory)" -ExitCode 3)
+    }
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($FileName)
+    $extension = [System.IO.Path]::GetExtension($FileName)
+    for ($sequence = 1; $sequence -le $maxSequence; $sequence++) {
+        if ($sequence -eq 1) {
+            $candidate = $FileName
+        } else {
+            $candidate = "${stem}_${sequence}${extension}"
+        }
+        $path = Join-Path $fullDirectory $candidate
+        try {
+            # 存在しなければ作る方法で開く。既存のファイルには追記も上書きもしない
+            $stream = New-Object System.IO.FileStream -ArgumentList @(
+                $path,
+                [System.IO.FileMode]::CreateNew,
+                [System.IO.FileAccess]::Write,
+                [System.IO.FileShare]::Read
+            )
+            return [pscustomobject]@{ Path = $path; Stream = $stream }
+        } catch {
+            # 同名のファイルがすでにある場合だけ、次の連番を試す
+            # (New-Object が例外を包むので、元の例外を取り出して判定する)
+            $cause = $_.Exception.GetBaseException()
+            if ($cause -is [System.IO.IOException] -and [System.IO.File]::Exists($path)) { continue }
+            throw (New-SsmcException -Message "ログファイルを作成できません: $path ($($cause.Message))" -ExitCode 3)
+        }
+    }
+    throw (New-SsmcException -Message "ログファイルの連番が上限 ($maxSequence) を超えました。出力先を整理してください: $fullDirectory" -ExitCode 3)
+}
 #endregion
 
 #region CredCache
