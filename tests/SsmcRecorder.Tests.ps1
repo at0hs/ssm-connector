@@ -266,6 +266,7 @@ Describe 'SessionRecorder.Run (ConPTY 実機)' -Skip:(-not $script:conPtySmoke) 
         function Invoke-RunWithTimeout {
             param([string]$CommandLine, $Log, $Screen, [int]$TimeoutSeconds = 30)
             $ps = [powershell]::Create()
+            $timedOut = $false
             try {
                 [void]$ps.AddScript({
                     param($CommandLine, $Log, $Screen)
@@ -273,14 +274,17 @@ Describe 'SessionRecorder.Run (ConPTY 実機)' -Skip:(-not $script:conPtySmoke) 
                 }).AddArgument($CommandLine).AddArgument($Log).AddArgument($Screen)
                 $async = $ps.BeginInvoke()
                 if (-not $async.AsyncWaitHandle.WaitOne($TimeoutSeconds * 1000)) {
-                    $ps.Stop()
+                    # Stop() は同期的で、止まらない Run では戻ってこないため、待たずに止めて失敗にする
+                    [void]$ps.BeginStop($null, $null)
+                    $timedOut = $true
                     throw "Run が $TimeoutSeconds 秒以内に終わりませんでした。"
                 }
                 $output = $ps.EndInvoke($async)
                 if ($ps.HadErrors) { throw $ps.Streams.Error[0].Exception }
                 return $output[0]
             } finally {
-                $ps.Dispose()
+                # 止まらなかった場合の Dispose も待ちに入る可能性があるため、行わずに残す
+                if (-not $timedOut) { $ps.Dispose() }
             }
         }
     }
@@ -299,6 +303,17 @@ Describe 'SessionRecorder.Run (ConPTY 実機)' -Skip:(-not $script:conPtySmoke) 
         # 画面側には端末制御用の ESC 入りの生の出力が届く
         [System.Text.Encoding]::UTF8.GetString($script:screen.ToArray()) | Should -BeLike '*hello-conpty*'
         $script:screen.ToArray() -contains 27 | Should -BeTrue
+        # ログには端末制御の ESC も、文字化けの代替文字（U+FFFD）も入らない
+        $bytes -contains 27 | Should -BeFalse
+        [System.Text.Encoding]::UTF8.GetString($bytes).Contains([string][char]0xFFFD) | Should -BeFalse
+        # ログは閉じない（呼び出し元のもの）ので、Run のあとも書き込める
+        $script:log.CanWrite | Should -BeTrue
+        { $script:log.WriteByte(65) } | Should -Not -Throw
+    }
+    It '日本語の出力も UTF-8 のままログに記録する' {
+        $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c echo 日本語テスト' -Log $script:log -Screen $script:screen
+        $result.ExitCode | Should -Be 0
+        [System.Text.Encoding]::UTF8.GetString($script:log.ToArray()) | Should -BeLike '*日本語テスト*'
     }
     It '子プロセスの終了コードを返す' {
         $result = Invoke-RunWithTimeout -CommandLine 'cmd.exe /c exit 7' -Log $script:log -Screen $script:screen

@@ -936,7 +936,13 @@ namespace Ssmc
             NativeMethods.STARTUPINFOEX startupInfo = new NativeMethods.STARTUPINFOEX();
             startupInfo.StartupInfo.cb = Marshal.SizeOf(typeof(NativeMethods.STARTUPINFOEX));
             startupInfo.lpAttributeList = attributeList;
-            startupInfo.StartupInfo.dwFlags = StartfUseStdHandles;
+            // 実標準入出力がリダイレクトされているとき（自動テストを Pester などの非対話ホストで動かす場合）だけ、
+            // 子が親のパイプを継承して ConPTY を通らなくなるのを防ぐため、標準ハンドルを NULL に指定する。
+            // 本番は PowerShell 側がリダイレクトを拒否するため、対話コンソールの経路は試作で確認した動作と同じ（フラグなし）にしてある。
+            if (!console.InputIsConsole || !console.OutputIsConsole)
+            {
+                startupInfo.StartupInfo.dwFlags = StartfUseStdHandles;
+            }
 
             // lpEnvironment を渡さないので、このプロセスの環境変数（認証情報を含む）がそのまま子へ引き継がれる。
             // ハンドルは継承しない（bInheritHandles = false）。標準入出力は ConPTY のものだけになる。
